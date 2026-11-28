@@ -48,6 +48,8 @@ my $orig_isValidRemoteHandler;
 my $orig_pathFromFileURL;
 my $orig_isFileURL;
 my $orig_image_resize;
+my $orig_tagDump;
+my $orig_trackinfo_menu;
 
 sub initPlugin {
 	my $class = shift;
@@ -432,6 +434,129 @@ sub _installHooks {
 			};
 		}
 	}
+
+	# 5. Fallback for Slim::Menu::TrackInfo::tagDump ("View Tags") when Audio::Scan
+	#    fails or returns no tags (e.g. mp4a-A9 DTS-HD MA .m4a lacking esds 0x05, or .mka)
+	if (!$orig_tagDump) {
+		eval { require Slim::Menu::TrackInfo };
+		my $coderef = Slim::Menu::TrackInfo->can('tagDump');
+		if ($coderef) {
+			$orig_tagDump = $coderef;
+			*Slim::Menu::TrackInfo::tagDump = sub {
+				my ($client, $callback, $params, $path, $key, $title) = @_;
+
+				return $orig_tagDump->(@_) unless defined $path && !ref $path;
+
+				my $clean_path = $path;
+				my $anchor;
+				if ($clean_path =~ s/#([^#]+)$//) {
+					$anchor = $1;
+				}
+
+				my $is_mka = ($clean_path =~ /\.mka$/i) ? 1 : 0;
+
+				# Fast path: let native Audio::Scan handle all non-MKA files that it parses cleanly
+				if (!$is_mka && -f $clean_path) {
+					require Audio::Scan;
+					my $s = do {
+						local $ENV{AUDIO_SCAN_NO_ARTWORK} = 1;
+						eval { Audio::Scan->scan_tags($clean_path) };
+					};
+					if (!$@ && ref $s eq 'HASH' && ref $s->{tags} eq 'HASH' && keys %{ $s->{tags} }) {
+						return $orig_tagDump->(@_);
+					}
+				}
+
+				# Fallback: probe via Wrapper (pure-Perl Matroska for .mka, ffprobe for .m4a/others)
+				if (-f $clean_path) {
+					my $probe = eval { Plugins::MultichannelAudio::Format::Wrapper::_probeFile($clean_path) };
+					if (ref $probe eq 'HASH') {
+						my %tags = %{ $probe->{tags} || {} };
+
+						# Merge matching chapter tags for multi-chapter .mka#start-end URLs
+						if ($is_mka && defined $anchor && $anchor =~ /^([\d.]+)-([\d.]+)$/ && ref $probe->{chapters} eq 'ARRAY') {
+							my $a_start = $1 + 0;
+							for my $ch (@{ $probe->{chapters} }) {
+								my $cs = ($ch->{start_time} // 0) + 0;
+								my $ce = ($ch->{end_time}   // 0) + 0;
+								if (abs($cs - $a_start) < 0.05 && $ce > $cs && ref $ch->{tags} eq 'HASH') {
+									delete $tags{TITLE};
+									while (my ($ck, $cv) = each %{ $ch->{tags} }) {
+										$tags{ uc($ck) } = $cv if defined $cv && length $cv;
+									}
+									last;
+								}
+							}
+						}
+
+						if (keys %tags) {
+							my $menu       = [];
+							my $colon      = Slim::Utils::Strings::cstring($client, 'COLON');
+							my $bytes      = Slim::Utils::Strings::cstring($client, 'BYTES');
+							my $filter_key = $key || '';
+
+							for my $k (sort keys %tags) {
+								next if $filter_key && $k ne $filter_key;
+								my $v = $tags{$k};
+								next unless defined $v;
+								if (length($v) > 256) {
+									$v = '(' . length($v) . " $bytes)";
+								}
+								push @$menu, {
+									type => 'text',
+									name => ($title || $k) . "$colon $v",
+								};
+							}
+
+							if (scalar @$menu) {
+								if ($callback && ref $callback) {
+									$callback->($menu);
+									return;
+								}
+								return $menu;
+							}
+						}
+					}
+				}
+
+				return $orig_tagDump->(@_);
+			};
+		}
+	}
+
+	# 6. Preserve #start-end chapter anchor on mka:// tracks in TrackInfo "View Tags" menu items
+	if (!$orig_trackinfo_menu) {
+		eval { require Slim::Menu::TrackInfo };
+		my $coderef = Slim::Menu::TrackInfo->can('menu');
+		if ($coderef) {
+			$orig_trackinfo_menu = $coderef;
+			*Slim::Menu::TrackInfo::menu = sub {
+				my $feed = $orig_trackinfo_menu->(@_);
+				if (ref $feed eq 'HASH' && defined $feed->{play}
+					&& $feed->{play} =~ m{^mka://}i && $feed->{play} =~ /(#[^#]+)$/)
+				{
+					my $frag = $1;
+					my @queue = (ref $feed->{items} eq 'ARRAY') ? @{ $feed->{items} } : ();
+					while (my $item = shift @queue) {
+						next unless ref $item eq 'HASH';
+						if (ref $item->{items} eq 'ARRAY') {
+							push @queue, @{ $item->{items} };
+						}
+						if (ref $item->{url} eq 'CODE'
+							&& ($item->{url} == \&Slim::Menu::TrackInfo::tagDump || ($orig_tagDump && $item->{url} == $orig_tagDump))
+							&& ref $item->{passthrough} eq 'ARRAY'
+							&& defined $item->{passthrough}[0]
+							&& !ref $item->{passthrough}[0]
+							&& $item->{passthrough}[0] =~ /\.mka$/i)
+						{
+							$item->{passthrough}[0] .= $frag;
+						}
+					}
+				}
+				return $feed;
+			};
+		}
+	}
 }
 
 sub _removeHooks {
@@ -445,6 +570,8 @@ sub _removeHooks {
 	*Slim::Utils::Misc::pathFromFileURL                  = $orig_pathFromFileURL     if $orig_pathFromFileURL;
 	*Slim::Music::Info::isFileURL                        = $orig_isFileURL           if $orig_isFileURL;
 	*Slim::Utils::ImageResizer::resize                   = $orig_image_resize       if $orig_image_resize;
+	*Slim::Menu::TrackInfo::tagDump                      = $orig_tagDump            if $orig_tagDump;
+	*Slim::Menu::TrackInfo::menu                         = $orig_trackinfo_menu     if $orig_trackinfo_menu;
 }
 
 sub playerCapabilities {

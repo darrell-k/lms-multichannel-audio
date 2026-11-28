@@ -600,6 +600,63 @@ sub _probeFile {
 	return $result;
 }
 
+my %TAG_ALIASES = (
+	'ALBUM_ARTIST'                => 'ALBUMARTIST',
+	'ALBUM ARTIST'                => 'ALBUMARTIST',
+	'MUSICBRAINZ_ALBUMARTIST'     => 'ALBUMARTIST',
+	'MUSICBRAINZ ALBUM ARTIST'    => 'ALBUMARTIST',
+	'MUSICBRAINZ_SORTNAME'        => 'ARTISTSORT',
+	'MUSICBRAINZ SORTNAME'        => 'ARTISTSORT',
+	'DESCRIPTION'                 => 'COMMENT',
+	'SETSUBTITLE'                 => 'DISCSUBTITLE',
+	'UNSYNCEDLYRICS'              => 'LYRICS',
+	'DISCTOTAL'                   => 'DISCC',
+	'TOTALDISCS'                  => 'DISCC',
+	'MUSICBRAINZ_TRACKID'         => 'MUSICBRAINZ_ID',
+	'MUSICBRAINZ TRACK ID'        => 'MUSICBRAINZ_ID',
+	'MUSICBRAINZ_ALBUMID'         => 'MUSICBRAINZ_ALBUM_ID',
+	'MUSICBRAINZ ALBUM ID'        => 'MUSICBRAINZ_ALBUM_ID',
+	'MUSICBRAINZ_ARTISTID'        => 'MUSICBRAINZ_ARTIST_ID',
+	'MUSICBRAINZ ARTIST ID'       => 'MUSICBRAINZ_ARTIST_ID',
+	'MUSICBRAINZ_ALBUMARTISTID'   => 'MUSICBRAINZ_ALBUMARTIST_ID',
+	'MUSICBRAINZ ALBUM ARTIST ID' => 'MUSICBRAINZ_ALBUMARTIST_ID',
+	'MUSICBRAINZ_ALBUMSTATUS'     => 'MUSICBRAINZ_ALBUM_STATUS',
+	'MUSICBRAINZ ALBUM STATUS'    => 'MUSICBRAINZ_ALBUM_STATUS',
+	'MUSICBRAINZ_TRMID'           => 'MUSICBRAINZ_TRM_ID',
+	'MUSICBRAINZ TRM ID'          => 'MUSICBRAINZ_TRM_ID',
+	'MUSICBRAINZ_ALBUMTYPE'       => 'RELEASETYPE',
+	'MUSICBRAINZ_ALBUM_TYPE'      => 'RELEASETYPE',
+	'MUSICBRAINZ ALBUM TYPE'      => 'RELEASETYPE',
+	'REPLAY GAIN'                 => 'REPLAYGAIN_TRACK_GAIN',
+	'PEAK LEVEL'                  => 'REPLAYGAIN_TRACK_PEAK',
+);
+
+my %REPLAYGAIN_KEYS = map { $_ => 1 } (
+	'REPLAYGAIN_TRACK_GAIN',
+	'REPLAYGAIN_TRACK_PEAK',
+	'REPLAYGAIN_ALBUM_GAIN',
+	'REPLAYGAIN_ALBUM_PEAK',
+	'REPLAY GAIN',
+	'PEAK LEVEL',
+	'MEDIA JUKEBOX: ALBUM GAIN',
+	'MEDIA JUKEBOX: REPLAY GAIN',
+	'MEDIA JUKEBOX: PEAK LEVEL',
+	'ITUNNORM',
+);
+
+my %SKIP_PASSTHROUGH_KEYS = map { $_ => 1 } (
+	keys(%TAG_ALIASES),
+	qw(
+		DISCNUMBER TRACK TRACKNUMBER PART_NUMBER TOTAL_PARTS
+		DATE DATE_RECORDED DATE_RELEASED ORIGINAL_DATE ORIGINALDATE ORIGINALYEAR
+		BPS DURATION NUMBER_OF_BYTES NUMBER_OF_FRAMES SOURCE_ID
+		MAJOR_BRAND MINOR_VERSION COMPATIBLE_BRANDS ENCODER CREATION_TIME
+		HANDLER_NAME LANGUAGE FILENAME MIMETYPE
+		CONTENT_TYPE CHANNELS SAMPLERATE SAMPLESIZE SECS BITRATE SIZE
+		FILESIZE TIMESTAMP OFFSET AUDIO VIRTUAL COVER COVER_LENGTH URL
+	),
+);
+
 sub _buildTagsFromProbe {
 	my ($path, $probe, $base, $chap_tags, $chap_num) = @_;
 	my %tags = ref $base eq 'HASH' ? %$base : ();
@@ -613,16 +670,45 @@ sub _buildTagsFromProbe {
 		}
 	}
 
-	$pt{ALBUMARTIST} //= $pt{ALBUM_ARTIST} if defined $pt{ALBUM_ARTIST};
+	my $vtype = lc($probe->{virtual_type} || '');
+	my $codec = lc($probe->{codec} || '');
+	my $is_bitstream = (
+		$vtype eq 'ec3' || $vtype eq 'thd' || $vtype eq 'dtshd'
+		|| $codec eq 'truehd' || $codec eq 'eac3' || $codec eq 'ac3' || $codec =~ /^dts/
+	) ? 1 : 0;
 
-	for my $key (qw(TITLE ARTIST ALBUM ALBUMARTIST COMPOSER GENRE DATE YEAR COMMENT DISCNUMBER)) {
-		if (!defined $tags{$key} && defined $pt{$key}) {
-			$tags{$key} = $pt{$key};
+	# Normalize format/tagger aliases into Lyrion canonical keys
+	while (my ($alias, $canon) = each %TAG_ALIASES) {
+		if (defined $pt{$alias} && length $pt{$alias} && !defined $pt{$canon}) {
+			$pt{$canon} = $pt{$alias};
 		}
 	}
 
+	# Never pass ReplayGain tags on bitstream formats (TrueHD, E-AC-3, AC-3, DTS)
+	# to prevent any accidental gain scaling / white noise on AVR passthrough.
+	if ($is_bitstream) {
+		for my $rg (keys %REPLAYGAIN_KEYS) {
+			delete $pt{$rg};
+			delete $tags{$rg};
+		}
+	}
+
+	# Disc number and disc count (supports "1/3" or separate DISC/DISCNUMBER + DISCC)
+	if (!defined $tags{DISC}) {
+		my $dval = $pt{DISC} // $pt{DISCNUMBER};
+		if (defined $dval && $dval =~ /^(\d+)\s*\/\s*(\d+)/) {
+			$tags{DISC}   = int($1);
+			$tags{DISCC} //= int($2);
+		} elsif (defined $dval && $dval =~ /^(\d+)/) {
+			$tags{DISC} = int($1);
+		}
+	}
+	if (!defined $tags{DISCC} && defined $pt{DISCC} && $pt{DISCC} =~ /^(\d+)/) {
+		$tags{DISCC} = int($1);
+	}
+
 	if (!defined $tags{YEAR}) {
-		for my $dkey (qw(YEAR DATE DATE_RECORDED DATE_RELEASED ORIGINAL_DATE)) {
+		for my $dkey (qw(YEAR DATE DATE_RECORDED DATE_RELEASED ORIGINAL_DATE ORIGINALDATE ORIGINALYEAR)) {
 			if (defined $pt{$dkey} && $pt{$dkey} =~ /^(\d{4})/) {
 				$tags{YEAR} = $1;
 				last;
@@ -631,12 +717,22 @@ sub _buildTagsFromProbe {
 	}
 
 	if (!defined $tags{TRACKNUM}) {
-		my $trk = $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER};
+		my $trk = $pt{TRACKNUM} // $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER};
 		if (defined $trk && $trk =~ /^(\d+)/) {
 			$tags{TRACKNUM} = int($1);
 		} elsif (defined $chap_num) {
 			$tags{TRACKNUM} = int($chap_num);
 		}
+	}
+
+	# Copy canonical Lyrion metadata keys and pass through custom contributor roles
+	while (my ($k, $v) = each %pt) {
+		next unless defined $v && length $v;
+		next if $k =~ /^_/;
+		next if $SKIP_PASSTHROUGH_KEYS{$k};
+		next if $is_bitstream && $REPLAYGAIN_KEYS{$k};
+		next if $k eq 'DISC' || $k eq 'DISCC' || $k eq 'YEAR' || $k eq 'TRACKNUM';
+		$tags{$k} //= $v;
 	}
 
 	if (!defined $tags{TITLE} || !length $tags{TITLE}) {

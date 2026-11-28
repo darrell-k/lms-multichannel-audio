@@ -63,6 +63,7 @@ use constant {
 	ID_TARGET_TYPE_VALUE   => 0x68CA,
 	ID_TAG_CHAPTER_UID     => 0x63C4,
 	ID_TAG_TRACK_UID       => 0x63C5,
+	ID_TAG_ATTACHMENT_UID  => 0x63C6,
 	ID_SIMPLE_TAG          => 0x67C8,
 	ID_TAG_NAME            => 0x45A3,
 	ID_TAG_STRING          => 0x4487,
@@ -283,7 +284,8 @@ sub parse {
 		tracks         => [],
 		chapters       => [],
 		cues           => [],
-		tags           => {},
+		album_tags     => {},
+		item_tags      => {},
 		chapter_tags   => {},
 		track_tags     => {},
 		cover_art      => undef,
@@ -400,7 +402,45 @@ sub parse {
 		$sample_size = 24;
 	}
 
-	my %merged_tags = %{ $state->{tags} };
+	# Merge hierarchical Matroska tags (TargetTypeValue >= 50 album-level vs < 50 track-level)
+	# while remaining compatible with flat taggers that put ALBUM + TITLE at TargetTypeValue = 50.
+	my %album_tags = %{ $state->{album_tags} };
+	my %item_tags  = %{ $state->{item_tags} };
+	my %merged_tags;
+
+	while (my ($k, $v) = each %item_tags) {
+		$merged_tags{$k} = $v;
+	}
+
+	if (defined $album_tags{ALBUM}) {
+		$merged_tags{ALBUM} //= $album_tags{ALBUM};
+	} elsif (defined $album_tags{TITLE}) {
+		# Per Matroska spec, TITLE at TargetTypeValue 50 is the album title
+		$merged_tags{ALBUM} //= $album_tags{TITLE};
+	}
+
+	if (defined $album_tags{ALBUMARTIST}) {
+		$merged_tags{ALBUMARTIST} //= $album_tags{ALBUMARTIST};
+	} elsif (defined $album_tags{ALBUM_ARTIST}) {
+		$merged_tags{ALBUMARTIST} //= $album_tags{ALBUM_ARTIST};
+	} elsif (defined $album_tags{ARTIST}) {
+		$merged_tags{ALBUMARTIST} //= $album_tags{ARTIST};
+	}
+
+	if (defined $album_tags{PART_NUMBER}) {
+		$merged_tags{DISCNUMBER} //= $album_tags{PART_NUMBER};
+	}
+
+	while (my ($k, $v) = each %album_tags) {
+		if ($k eq 'TITLE') {
+			# Only treat T=50 TITLE as track TITLE if ALBUM was also provided (flat tagger)
+			$merged_tags{TITLE} //= $v if defined $album_tags{ALBUM};
+			next;
+		}
+		next if $k eq 'PART_NUMBER';
+		$merged_tags{$k} //= $v;
+	}
+
 	if (defined $audio_track->{uid} && exists $state->{track_tags}{ $audio_track->{uid} }) {
 		while (my ($k, $v) = each %{ $state->{track_tags}{ $audio_track->{uid} } }) {
 			$merged_tags{$k} //= $v;
@@ -696,7 +736,7 @@ sub _parse_tags {
 		last unless defined $sz && ($pos + $sz) <= $end;
 		if ($id == ID_TAG) {
 			my $target_type = 50;
-			my ($chap_uid, $track_uid);
+			my ($chap_uid, $track_uid, $attach_uid);
 			my %kv;
 			my $p = $pos;
 			my $e = $pos + $sz;
@@ -718,6 +758,8 @@ sub _parse_tags {
 							$chap_uid = _decode_uint($tchunk);
 						} elsif ($tid == ID_TAG_TRACK_UID) {
 							$track_uid = _decode_uint($tchunk);
+						} elsif ($tid == ID_TAG_ATTACHMENT_UID) {
+							$attach_uid = _decode_uint($tchunk);
 						}
 						$tp += $tsz;
 					}
@@ -743,7 +785,9 @@ sub _parse_tags {
 				}
 				$p += $csz;
 			}
-			if (defined $chap_uid) {
+			if (defined $attach_uid) {
+				# Skip attachment-targeted tags (e.g., FILENAME / MIMETYPE on cover.jpg)
+			} elsif (defined $chap_uid) {
 				while (my ($k, $v) = each %kv) {
 					$state->{chapter_tags}{$chap_uid}{$k} //= $v;
 				}
@@ -751,9 +795,13 @@ sub _parse_tags {
 				while (my ($k, $v) = each %kv) {
 					$state->{track_tags}{$track_uid}{$k} //= $v;
 				}
+			} elsif ($target_type < 50) {
+				while (my ($k, $v) = each %kv) {
+					$state->{item_tags}{$k} //= $v;
+				}
 			} else {
 				while (my ($k, $v) = each %kv) {
-					$state->{tags}{$k} //= $v;
+					$state->{album_tags}{$k} //= $v;
 				}
 			}
 		}
