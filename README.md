@@ -1,10 +1,14 @@
-# LMS Multichannel & Bitstream Audio Plugin (`v1.2.2`)
+# LMS Multichannel & Bitstream Audio Plugin (`v1.2.3`)
 
 `MultichannelAudio` is a Lyrion / Logitech Media Server (LMS 9.0+) plugin that unlocks discrete multichannel LPCM (up to 7.1) and raw IEC 61937 HDMI bitstream passthrough (Dolby Digital Plus Atmos, Dolby TrueHD Atmos, DTS-HD Master Audio / Auro-3D) for capable Squeezelite players, featuring pure-Perl Matroska (`.mka`) container parsing, binary cluster seeking, embedded `.mka` cover art rendering, and automatic stereo downmix fallback.
 
 ---
 
-## Features in v1.2.2
+## Features in v1.2.3
+
+- **"View Tags" Fallback & Chapter Tag Inspection (`Plugin.pm`):** Hooks `Slim::Menu::TrackInfo::tagDump` and `Slim::Menu::TrackInfo::menu` in memory (leaving native `Audio::Scan` untouched on standard files) so **More -> More Info -> View Tags** works for `.mka` files (including per-chapter tags on multi-chapter `mka://#start-end` tracks) and `mp4a-A9` DTS-HD MA / Auro-3D `.m4a` files where `Audio::Scan` fails.
+- **Hierarchical Matroska Tagging (`Format/Matroska.pm`):** Resolves `TargetTypeValue` album-level (`>= 50`) vs. track-level (`< 50`) tags (mapping `T=50` `TITLE`/`ARTIST`/`PART_NUMBER` to `ALBUM`/`ALBUMARTIST`/`DISCNUMBER` while preserving compatibility with flat taggers) and ignores attachment-targeted tags (`TagAttachmentUID`).
+- **Full Lyrion Canonical Tag Normalization & Bitstream ReplayGain Safety (`Format/Wrapper.pm`):** Normalizes standard Lyrion aliases (`ALBUMARTIST`, `DISC`/`DISCC` splitting, `YEAR`, `TRACKNUM`, `DISCSUBTITLE`, `LYRICS`, `MUSICBRAINZ_*`, `RELEASETYPE`), passes through custom contributor roles, and strips all ReplayGain tags (`REPLAYGAIN_*`, `ITUNNORM`) from bitstream formats (`truehd`, `eac3`, `ac3`, `dts`) to prevent AVR passthrough noise.
 
 - **Pure-Perl Matroska (`.mka`) Parsing & Bit-Level E-AC-3 Atmos Detection:** Complete EBML and Matroska demuxer written in pure Perl without requiring external binary tools (`mkvmerge` or `ffmpeg`), including an ETSI TS 102 366 / TS 103 420 bit-level BSI/JOC parser for accurate Dolby Digital Plus + Dolby Atmos (`ec3`) identification.
 - **Embedded `.mka` Cover Art Integration:** Extracts embedded Matroska artwork during library scans (populating `COVER`, `FILESIZE`, and `TIMESTAMP` on virtual `mka://` tracks) and hooks `Slim::Utils::ImageResizer::resize` so embedded `.mka` cover art precaches and renders natively in the LMS Web UI despite `Audio::Scan` lacking Matroska support.
@@ -23,7 +27,7 @@
 ```
 MultichannelAudio/
 ├── Plugin.pm                          # Main plugin initialization, sync-group intersection & ImageResizer hooks
-├── install.xml                        # LMS plugin manifest (v1.2.2)
+├── install.xml                        # LMS plugin manifest (v1.2.3)
 ├── custom-convert.conf                # Transcoding, bitstream passthrough & resampling rules
 ├── custom-types.conf                  # MIME type mappings for MKA, E-AC-3, TrueHD, DTS-HD
 ├── Format/
@@ -48,7 +52,7 @@ Full end-to-end verification completed across both multichannel HDMI endpoints a
 ## Installation
 
 ### Manual Installation
-1. Download `MultichannelAudio-1.2.2.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.2) page.
+1. Download `MultichannelAudio-1.2.3.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.3) page.
 2. Unzip into your LMS Plugins directory:
    `/var/lib/squeezeboxserver/Plugins/MultichannelAudio`
 3. Restart Lyrion / Logitech Media Server:

@@ -4,11 +4,11 @@
     <title lang="EN">Multichannel &amp; Bitstream Audio Repository</title>
   </details>
   <plugins>
-    <plugin name="MultichannelAudio" version="1.2.2" minTarget="9.0.0" maxTarget="9.*">
+    <plugin name="MultichannelAudio" version="1.2.3" minTarget="9.0.0" maxTarget="9.*">
       <title lang="EN">Multichannel &amp; Bitstream Audio</title>
       <desc lang="EN">Enables discrete multichannel LPCM (up to 7.1) and raw IEC 61937 HDMI bitstream passthrough (Dolby Digital Plus Atmos, Dolby TrueHD Atmos, DTS-HD MA / Auro-3D) for capable Squeezelite players, with automatic stereo downmix fallback for stereo players and mixed sync groups.</desc>
-      <url>https://github.com/gorman42/lms-multichannel-audio/releases/download/v1.2.2/MultichannelAudio-1.2.2.zip</url>
-      <sha><NEW_SHA1></sha>
+      <url>https://github.com/gorman42/lms-multichannel-audio/releases/download/v1.2.3/MultichannelAudio-1.2.3.zip</url>
+      <sha>29cc15c6b95594c13104f54d14d6bd2d0901e99b</sha>
       <creator>gorman42</creator>
     </plugin>
   </plugins>
