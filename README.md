@@ -1,8 +1,13 @@
-# LMS Multichannel & Bitstream Audio Plugin (`v1.2.3`)
+# LMS Multichannel & Bitstream Audio Plugin (`v1.2.4`)
 
 `MultichannelAudio` is a Lyrion / Logitech Media Server (LMS 9.0+) plugin that unlocks discrete multichannel LPCM (up to 7.1) and raw IEC 61937 HDMI bitstream passthrough (Dolby Digital Plus Atmos, Dolby TrueHD Atmos, DTS-HD Master Audio / Auro-3D) for capable Squeezelite players, featuring pure-Perl Matroska (`.mka`) container parsing, binary cluster seeking, embedded `.mka` cover art rendering, and automatic stereo downmix fallback.
 
 ---
+
+## Features in v1.2.4
+
+- **Pure-Perl `.m4a`/`.mp4` Stereo Fast Path (`Format/Wrapper.pm`):** Adds `_peekMp4Info()` to seek past `mdat` and inspect `moov -> trak -> mdia -> minf -> stbl -> stsd`, bypassing `ffprobe` for single-track 1- or 2-channel AAC/ALAC/MP3 `.m4a`/`.mp4` files and routing them directly to native LMS tagging.
+- **Zero-Tradeoff `bad esds box` Guard (`Format/Wrapper.pm`):** Skips redundant `$native->getTag()` calls specifically on `mp4a` containers carrying non-AAC/MP3 `esds` `objectTypeIndication` (such as `0xA9` DTS-HD MA / Auro-3D muxed in `.m4a`) where `Audio::Scan` aborts, while preserving native `Audio::Scan` artwork and tag lookups on all other multichannel/immersive containers.
 
 ## Features in v1.2.3
 
@@ -27,7 +32,7 @@
 ```
 MultichannelAudio/
 ├── Plugin.pm                          # Main plugin initialization, sync-group intersection & ImageResizer hooks
-├── install.xml                        # LMS plugin manifest (v1.2.3)
+├── install.xml                        # LMS plugin manifest (v1.2.4)
 ├── custom-convert.conf                # Transcoding, bitstream passthrough & resampling rules
 ├── custom-types.conf                  # MIME type mappings for MKA, E-AC-3, TrueHD, DTS-HD
 ├── Format/
@@ -52,7 +57,7 @@ Full end-to-end verification completed across both multichannel HDMI endpoints a
 ## Installation
 
 ### Manual Installation
-1. Download `MultichannelAudio-1.2.3.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.3) page.
+1. Download `MultichannelAudio-1.2.4.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.4) page.
 2. Unzip into your LMS Plugins directory:
    `/var/lib/squeezeboxserver/Plugins/MultichannelAudio`
 3. Restart Lyrion / Logitech Media Server:
