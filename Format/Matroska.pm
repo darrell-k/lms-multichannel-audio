@@ -728,6 +728,32 @@ sub _parse_cues {
 	}
 }
 
+sub _add_tag {
+	my ($hash, $key, $val) = @_;
+	return unless defined $key && length $key && defined $val;
+
+	my @vals = (ref $val eq 'ARRAY') ? @$val : ($val);
+	for my $v (@vals) {
+		next unless defined $v && length $v;
+		if (!exists $hash->{$key}) {
+			$hash->{$key} = $v;
+			next;
+		}
+		if (ref $hash->{$key} eq 'ARRAY') {
+			my $seen = 0;
+			for my $existing (@{ $hash->{$key} }) {
+				if ($existing eq $v) {
+					$seen = 1;
+					last;
+				}
+			}
+			push @{ $hash->{$key} }, $v unless $seen;
+		} elsif ($hash->{$key} ne $v) {
+			$hash->{$key} = [ $hash->{$key}, $v ];
+		}
+	}
+}
+
 sub _parse_tags {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
@@ -736,7 +762,7 @@ sub _parse_tags {
 		last unless defined $sz && ($pos + $sz) <= $end;
 		if ($id == ID_TAG) {
 			my $target_type = 50;
-			my ($chap_uid, $track_uid, $attach_uid);
+			my (@chap_uids, $track_uid, $attach_uid);
 			my %kv;
 			my $p = $pos;
 			my $e = $pos + $sz;
@@ -755,7 +781,7 @@ sub _parse_tags {
 						if ($tid == ID_TARGET_TYPE_VALUE) {
 							$target_type = _decode_uint($tchunk);
 						} elsif ($tid == ID_TAG_CHAPTER_UID) {
-							$chap_uid = _decode_uint($tchunk);
+							push @chap_uids, _decode_uint($tchunk);
 						} elsif ($tid == ID_TAG_TRACK_UID) {
 							$track_uid = _decode_uint($tchunk);
 						} elsif ($tid == ID_TAG_ATTACHMENT_UID) {
@@ -780,28 +806,32 @@ sub _parse_tags {
 						$sp += $ssz;
 					}
 					if (defined $tname && length $tname && defined $tval && length $tval) {
-						$kv{$tname} = $tval;
+						_add_tag(\%kv, $tname, $tval);
 					}
 				}
 				$p += $csz;
 			}
 			if (defined $attach_uid) {
 				# Skip attachment-targeted tags (e.g., FILENAME / MIMETYPE on cover.jpg)
-			} elsif (defined $chap_uid) {
-				while (my ($k, $v) = each %kv) {
-					$state->{chapter_tags}{$chap_uid}{$k} //= $v;
+			} elsif (@chap_uids) {
+				for my $cuid (@chap_uids) {
+					$state->{chapter_tags}{$cuid} ||= {};
+					while (my ($k, $v) = each %kv) {
+						_add_tag($state->{chapter_tags}{$cuid}, $k, $v);
+					}
 				}
 			} elsif (defined $track_uid && $target_type < 50) {
+				$state->{track_tags}{$track_uid} ||= {};
 				while (my ($k, $v) = each %kv) {
-					$state->{track_tags}{$track_uid}{$k} //= $v;
+					_add_tag($state->{track_tags}{$track_uid}, $k, $v);
 				}
 			} elsif ($target_type < 50) {
 				while (my ($k, $v) = each %kv) {
-					$state->{item_tags}{$k} //= $v;
+					_add_tag($state->{item_tags}, $k, $v);
 				}
 			} else {
 				while (my ($k, $v) = each %kv) {
-					$state->{album_tags}{$k} //= $v;
+					_add_tag($state->{album_tags}, $k, $v);
 				}
 			}
 		}
@@ -1413,10 +1443,18 @@ if (!caller && @ARGV) {
 	printf "Format     : %d ch, %d Hz, %d-bit, %.3f s\n", $meta->{channels}, $meta->{sample_rate}, $meta->{sample_size}, $meta->{secs};
 	printf "Cover Art  : %s (%d bytes)\n", $meta->{has_cover} ? 'YES' : 'NO', defined $meta->{cover_art} ? length($meta->{cover_art}) : 0;
 	printf "Cues       : %d entries\n", scalar(@{ $meta->{cues} });
+	printf "Tags       : %d keys\n", scalar(keys %{ $meta->{tags} });
+	for my $k (sort keys %{ $meta->{tags} }) {
+		my $v = $meta->{tags}{$k};
+		my $s = ref $v eq 'ARRAY' ? join(' | ', @$v) : $v;
+		printf "  %-24s : %s\n", $k, $s;
+	}
 	printf "Chapters   : %d entries\n", scalar(@{ $meta->{chapters} });
 	for my $i (0 .. $#{ $meta->{chapters} }) {
 		my $c = $meta->{chapters}[$i];
-		printf "  [%02d] %.6f -> %.6f : %s\n", $i + 1, $c->{start_time}, $c->{end_time} // 0, $c->{tags}{TITLE} // '';
+		my $t = $c->{tags}{TITLE} // '';
+		$t = join(' | ', @$t) if ref $t eq 'ARRAY';
+		printf "  [%02d] %.6f -> %.6f : %s\n", $i + 1, $c->{start_time}, $c->{end_time} // 0, $t;
 	}
 }
 

@@ -12,6 +12,7 @@ use Slim::Utils::Misc;
 use Slim::Utils::Prefs;
 
 use Plugins::MultichannelAudio::Format::Matroska;
+use Plugins::MultichannelAudio::Format::MP4;
 
 our $AUTOLOAD;
 
@@ -129,6 +130,21 @@ sub _extractMkaCoverArt {
 	return (defined $data && length($data) > 0) ? $data : undef;
 }
 
+sub _extractMp4CoverArt {
+	my ($path) = @_;
+	return undef unless defined $path && -f $path;
+
+	if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH' && defined $cached_probe->{cover_art}) {
+		return length($cached_probe->{cover_art}) > 0 ? $cached_probe->{cover_art} : undef;
+	}
+
+	my $art = eval { Plugins::MultichannelAudio::Format::MP4->extract_cover($path) };
+	if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH') {
+		$cached_probe->{cover_art} = defined $art ? $art : '';
+	}
+	return (defined $art && length($art) > 0) ? $art : undef;
+}
+
 sub getCoverArt {
 	my ($class, $url) = @_;
 	my $path = _urlToPath($url);
@@ -136,6 +152,18 @@ sub getCoverArt {
 		$path =~ s/#[^#]+$//;
 		if ($path =~ /\.mka$/i) {
 			return _extractMkaCoverArt($path);
+		}
+		if ($path =~ /\.(?:m4a|mp4)$/i) {
+			my $mp4_info = _peekMp4Info($path);
+			if ($mp4_info && $mp4_info->{skip_native}) {
+				return _extractMp4CoverArt($path);
+			}
+			my $native = _ensureNativeLoaded(_nativeClassForPath($path) || _fallbackNativeClass());
+			if ($native && $native->can('getCoverArt')) {
+				my $art = eval { $native->getCoverArt($url) };
+				return $art if defined $art && length($art) > 0;
+			}
+			return _extractMp4CoverArt($path);
 		}
 	}
 	my $native = _ensureNativeLoaded(_nativeClassForPath($path) || _fallbackNativeClass());
@@ -381,8 +409,12 @@ sub getTag {
 	$tags = _buildTagsFromProbe($path, $probe, $tags);
 	$tags->{CONTENT_TYPE} = $vtype;
 	$tags->{CHANNELS}     = $channels;
+	if (!$tags->{COVER_LENGTH} && $probe->{cover_len}) {
+		$tags->{COVER_LENGTH} = $probe->{cover_len};
+		$tags->{COVER}        = $probe->{cover_len};
+	}
 
-	if ($prefs->get('append_title_tags') && $tags->{TITLE}) {
+	if ($prefs->get('append_title_tags') && $tags->{TITLE} && !ref $tags->{TITLE}) {
 		my $badge = $probe->{badge};
 		if ($badge && $tags->{TITLE} !~ /\Q$badge\E/) {
 			$tags->{TITLE} .= " $badge";
@@ -746,7 +778,7 @@ sub _probeFile {
 			my %merged_tags;
 			if (ref $meta->{tags} eq 'HASH') {
 				while (my ($k, $v) = each %{ $meta->{tags} }) {
-					$merged_tags{ uc($k) } = $v if defined $v && length $v;
+					$merged_tags{ uc($k) } = $v if _hasTagValue($v);
 				}
 			}
 
@@ -762,7 +794,7 @@ sub _probeFile {
 				$badge = '[E-AC-3]';
 			} elsif ($codec eq 'dts' && $profile =~ /dts-hd ma/) {
 				$vtype = 'dtshd';
-				my $hint = join(' ', values %merged_tags);
+				my $hint = join(' ', map { ref $_ eq 'ARRAY' ? @$_ : $_ } values %merged_tags);
 				$badge = ($hint =~ /auro[\s\-_]?3d/i) ? '[Auro-3D]' : '[DTS-HD MA]';
 			} elsif ($channels > 2) {
 				$vtype = 'mchflc';
@@ -882,6 +914,25 @@ sub _probeFile {
 		}
 	}
 
+	# Supplement ffprobe tags with pure-Perl MP4 ilst atoms (e.g. WORK/©wrk, MOVEMENTNAME/©mvn,
+	# multi-value tags, and covr byte length) so MP4/M4A files achieve full LMS-schema parity
+	# even when Audio::Scan fails (e.g. mp4a-A9) or ffprobe omits standard iTunes atoms.
+	my $cover_len = 0;
+	if ($path =~ /\.(?:m4a|mp4)$/i) {
+		my $mp4_meta = eval { Plugins::MultichannelAudio::Format::MP4->parse($path, { with_cover => 0 }) };
+		if (ref $mp4_meta eq 'HASH') {
+			if (ref $mp4_meta->{tags} eq 'HASH') {
+				while (my ($k, $v) = each %{ $mp4_meta->{tags} }) {
+					$merged_tags{ uc($k) } = $v if _hasTagValue($v);
+				}
+			}
+			if ($mp4_meta->{has_cover}) {
+				$has_cover = 1;
+				$cover_len = $mp4_meta->{cover_len} || 0;
+			}
+		}
+	}
+
 	my $chapters = (ref $data->{chapters} eq 'ARRAY') ? $data->{chapters} : [];
 	my $secs     = ($data->{format}{duration} || $audio_stream->{duration} || 0) + 0;
 	my $bitrate  = int($audio_stream->{bit_rate} || $data->{format}{bit_rate} || 0);
@@ -899,6 +950,7 @@ sub _probeFile {
 		tags         => \%merged_tags,
 		chapters     => $chapters,
 		has_cover    => $has_cover ? 1 : 0,
+		cover_len    => $cover_len,
 		virtual_type => $vtype,
 		badge        => $badge,
 	};
@@ -921,6 +973,7 @@ my %TAG_ALIASES = (
 	'UNSYNCEDLYRICS'              => 'LYRICS',
 	'DISCTOTAL'                   => 'DISCC',
 	'TOTALDISCS'                  => 'DISCC',
+	'TOTAL_PARTS'                 => 'DISCC',
 	'MUSICBRAINZ_TRACKID'         => 'MUSICBRAINZ_ID',
 	'MUSICBRAINZ TRACK ID'        => 'MUSICBRAINZ_ID',
 	'MUSICBRAINZ_ALBUMID'         => 'MUSICBRAINZ_ALBUM_ID',
@@ -966,6 +1019,20 @@ my %SKIP_PASSTHROUGH_KEYS = map { $_ => 1 } (
 	),
 );
 
+sub _hasTagValue {
+	my ($v) = @_;
+	return 0 unless defined $v;
+	return scalar(@$v) > 0 if ref $v eq 'ARRAY';
+	return length($v) > 0;
+}
+
+sub _firstScalar {
+	my ($v) = @_;
+	return undef unless defined $v;
+	return $v->[0] if ref $v eq 'ARRAY';
+	return $v;
+}
+
 sub _buildTagsFromProbe {
 	my ($path, $probe, $base, $chap_tags, $chap_num) = @_;
 	my %tags = ref $base eq 'HASH' ? %$base : ();
@@ -975,7 +1042,7 @@ sub _buildTagsFromProbe {
 		# Container-level TITLE in multi-chapter MKA is the album title, not the track title
 		delete $pt{TITLE};
 		while (my ($k, $v) = each %$chap_tags) {
-			$pt{ uc($k) } = $v if defined $v && length $v;
+			$pt{ uc($k) } = $v if _hasTagValue($v);
 		}
 	}
 
@@ -988,7 +1055,7 @@ sub _buildTagsFromProbe {
 
 	# Normalize format/tagger aliases into Lyrion canonical keys
 	while (my ($alias, $canon) = each %TAG_ALIASES) {
-		if (defined $pt{$alias} && length $pt{$alias} && !defined $pt{$canon}) {
+		if (_hasTagValue($pt{$alias}) && !_hasTagValue($pt{$canon})) {
 			$pt{$canon} = $pt{$alias};
 		}
 	}
@@ -1004,7 +1071,7 @@ sub _buildTagsFromProbe {
 
 	# Disc number and disc count (supports "1/3" or separate DISC/DISCNUMBER + DISCC)
 	if (!defined $tags{DISC}) {
-		my $dval = $pt{DISC} // $pt{DISCNUMBER};
+		my $dval = _firstScalar($pt{DISC} // $pt{DISCNUMBER});
 		if (defined $dval && $dval =~ /^(\d+)\s*\/\s*(\d+)/) {
 			$tags{DISC}   = int($1);
 			$tags{DISCC} //= int($2);
@@ -1012,13 +1079,17 @@ sub _buildTagsFromProbe {
 			$tags{DISC} = int($1);
 		}
 	}
-	if (!defined $tags{DISCC} && defined $pt{DISCC} && $pt{DISCC} =~ /^(\d+)/) {
-		$tags{DISCC} = int($1);
+	if (!defined $tags{DISCC}) {
+		my $dc = _firstScalar($pt{DISCC});
+		if (defined $dc && $dc =~ /^(\d+)/) {
+			$tags{DISCC} = int($1);
+		}
 	}
 
 	if (!defined $tags{YEAR}) {
 		for my $dkey (qw(YEAR DATE DATE_RECORDED DATE_RELEASED ORIGINAL_DATE ORIGINALDATE ORIGINALYEAR)) {
-			if (defined $pt{$dkey} && $pt{$dkey} =~ /^(\d{4})/) {
+			my $dv = _firstScalar($pt{$dkey});
+			if (defined $dv && $dv =~ /^(\d{4})/) {
 				$tags{YEAR} = $1;
 				last;
 			}
@@ -1026,7 +1097,7 @@ sub _buildTagsFromProbe {
 	}
 
 	if (!defined $tags{TRACKNUM}) {
-		my $trk = $pt{TRACKNUM} // $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER};
+		my $trk = _firstScalar($pt{TRACKNUM} // $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER});
 		if (defined $trk && $trk =~ /^(\d+)/) {
 			$tags{TRACKNUM} = int($1);
 		} elsif (defined $chap_num) {
@@ -1036,7 +1107,7 @@ sub _buildTagsFromProbe {
 
 	# Copy canonical Lyrion metadata keys and pass through custom contributor roles
 	while (my ($k, $v) = each %pt) {
-		next unless defined $v && length $v;
+		next unless _hasTagValue($v);
 		next if $k =~ /^_/;
 		next if $SKIP_PASSTHROUGH_KEYS{$k};
 		next if $is_bitstream && $REPLAYGAIN_KEYS{$k};
@@ -1044,7 +1115,7 @@ sub _buildTagsFromProbe {
 		$tags{$k} //= $v;
 	}
 
-	if (!defined $tags{TITLE} || !length $tags{TITLE}) {
+	if (!_hasTagValue($tags{TITLE})) {
 		if (defined $chap_num) {
 			$tags{TITLE} = "Track $chap_num";
 		} else {

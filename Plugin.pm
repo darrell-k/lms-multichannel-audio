@@ -201,9 +201,9 @@ sub _installHooks {
 		}
 	}
 
-	# Intercept Slim::Utils::ImageResizer::resize for .mka files so both the scanner
-	# (precacheAllArtwork) and live web UI (Slim::Web::Graphics) receive raw embedded
-	# cover art bytes instead of passing .mka paths to Audio::Scan / GDResizer.
+	# Intercept Slim::Utils::ImageResizer::resize for .mka files and Audio::Scan-incompatible
+	# MP4/M4A files (e.g. mp4a-A9 DTS-HD MA) so both the scanner (precacheAllArtwork) and
+	# live web UI (Slim::Web::Graphics) receive raw embedded cover art bytes.
 	if (!$orig_image_resize) {
 		eval { require Slim::Utils::ImageResizer };
 		my $coderef = Slim::Utils::ImageResizer->can('resize');
@@ -211,12 +211,24 @@ sub _installHooks {
 			$orig_image_resize = $coderef;
 			*Slim::Utils::ImageResizer::resize = sub {
 				my ($class, $file, @rest) = @_;
-				if (defined $file && !ref $file && $file =~ /\.mka(?:#[^#]+)?$/i) {
-					my $mka_path = $file;
-					$mka_path =~ s/#[^#]+$//;
-					my $art = Plugins::MultichannelAudio::Format::Wrapper::_extractMkaCoverArt($mka_path);
-					if (defined $art && length($art) > 0) {
-						return $orig_image_resize->($class, \$art, @rest);
+				if (defined $file && !ref $file) {
+					if ($file =~ /\.mka(?:#[^#]+)?$/i) {
+						my $mka_path = $file;
+						$mka_path =~ s/#[^#]+$//;
+						my $art = Plugins::MultichannelAudio::Format::Wrapper::_extractMkaCoverArt($mka_path);
+						if (defined $art && length($art) > 0) {
+							return $orig_image_resize->($class, \$art, @rest);
+						}
+					} elsif ($file =~ /\.(?:m4a|mp4)(?:#[^#]+)?$/i) {
+						my $mp4_path = $file;
+						$mp4_path =~ s/#[^#]+$//;
+						my $mp4_info = Plugins::MultichannelAudio::Format::Wrapper::_peekMp4Info($mp4_path);
+						if ($mp4_info && $mp4_info->{skip_native}) {
+							my $art = Plugins::MultichannelAudio::Format::Wrapper::_extractMp4CoverArt($mp4_path);
+							if (defined $art && length($art) > 0) {
+								return $orig_image_resize->($class, \$art, @rest);
+							}
+						}
 					}
 				}
 				return $orig_image_resize->($class, $file, @rest);
@@ -454,9 +466,14 @@ sub _installHooks {
 				}
 
 				my $is_mka = ($clean_path =~ /\.mka$/i) ? 1 : 0;
+				my $skip_native = 0;
+				if (!$is_mka && $clean_path =~ /\.(?:m4a|mp4)$/i && -f $clean_path) {
+					my $mp4_info = Plugins::MultichannelAudio::Format::Wrapper::_peekMp4Info($clean_path);
+					$skip_native = 1 if $mp4_info && $mp4_info->{skip_native};
+				}
 
 				# Fast path: let native Audio::Scan handle all non-MKA files that it parses cleanly
-				if (!$is_mka && -f $clean_path) {
+				if (!$is_mka && !$skip_native && -f $clean_path) {
 					require Audio::Scan;
 					my $s = do {
 						local $ENV{AUDIO_SCAN_NO_ARTWORK} = 1;
@@ -467,54 +484,81 @@ sub _installHooks {
 					}
 				}
 
-				# Fallback: probe via Wrapper (pure-Perl Matroska for .mka, ffprobe for .m4a/others)
+				# Fallback: pure-Perl MP4 ilst raw_tags for .m4a/.mp4 (matches native Audio::Scan View Tags
+				# without ffprobe container noise/duplicates), or Wrapper::_probeFile for .mka/others.
 				if (-f $clean_path) {
-					my $probe = eval { Plugins::MultichannelAudio::Format::Wrapper::_probeFile($clean_path) };
-					if (ref $probe eq 'HASH') {
-						my %tags = %{ $probe->{tags} || {} };
+					my %tags;
+					my $is_mp4 = (!$is_mka && $clean_path =~ /\.(?:m4a|mp4)$/i) ? 1 : 0;
 
-						# Merge matching chapter tags for multi-chapter .mka#start-end URLs
-						if ($is_mka && defined $anchor && $anchor =~ /^([\d.]+)-([\d.]+)$/ && ref $probe->{chapters} eq 'ARRAY') {
-							my $a_start = $1 + 0;
-							for my $ch (@{ $probe->{chapters} }) {
-								my $cs = ($ch->{start_time} // 0) + 0;
-								my $ce = ($ch->{end_time}   // 0) + 0;
-								if (abs($cs - $a_start) < 0.05 && $ce > $cs && ref $ch->{tags} eq 'HASH') {
-									delete $tags{TITLE};
-									while (my ($ck, $cv) = each %{ $ch->{tags} }) {
-										$tags{ uc($ck) } = $cv if defined $cv && length $cv;
+					if ($is_mp4) {
+						my $mp4_meta = eval { Plugins::MultichannelAudio::Format::MP4->parse($clean_path, { with_cover => 0 }) };
+						if (ref $mp4_meta eq 'HASH' && ref $mp4_meta->{raw_tags} eq 'HASH') {
+							while (my ($rk, $rv) = each %{ $mp4_meta->{raw_tags} }) {
+								my $dk = $rk;
+								$dk =~ s/^----:com\.apple\.iTunes://i;
+								$tags{$dk} = $rv;
+							}
+							if ($mp4_meta->{has_cover} && $mp4_meta->{cover_len}) {
+								$tags{COVR} = $mp4_meta->{cover_len};
+							}
+						}
+					}
+
+					if (!keys %tags) {
+						my $probe = eval { Plugins::MultichannelAudio::Format::Wrapper::_probeFile($clean_path) };
+						if (ref $probe eq 'HASH') {
+							%tags = %{ $probe->{tags} || {} };
+
+							# Merge matching chapter tags for multi-chapter .mka#start-end URLs
+							if ($is_mka && defined $anchor && $anchor =~ /^([\d.]+)-([\d.]+)$/ && ref $probe->{chapters} eq 'ARRAY') {
+								my $a_start = $1 + 0;
+								for my $ch (@{ $probe->{chapters} }) {
+									my $cs = ($ch->{start_time} // 0) + 0;
+									my $ce = ($ch->{end_time}   // 0) + 0;
+									if (abs($cs - $a_start) < 0.05 && $ce > $cs && ref $ch->{tags} eq 'HASH') {
+										delete $tags{TITLE};
+										while (my ($ck, $cv) = each %{ $ch->{tags} }) {
+											$tags{ uc($ck) } = $cv if defined $cv && (ref $cv eq 'ARRAY' ? scalar(@$cv) : length($cv));
+										}
+										last;
 									}
-									last;
 								}
 							}
 						}
+					}
 
-						if (keys %tags) {
-							my $menu       = [];
-							my $colon      = Slim::Utils::Strings::cstring($client, 'COLON');
-							my $bytes      = Slim::Utils::Strings::cstring($client, 'BYTES');
-							my $filter_key = $key || '';
+					if (keys %tags) {
+						my $menu       = [];
+						my $colon      = Slim::Utils::Strings::cstring($client, 'COLON');
+						my $bytes      = Slim::Utils::Strings::cstring($client, 'BYTES');
+						my $filter_key = $key || '';
 
-							for my $k (sort keys %tags) {
-								next if $filter_key && $k ne $filter_key;
-								my $v = $tags{$k};
-								next unless defined $v;
-								if (length($v) > 256) {
-									$v = '(' . length($v) . " $bytes)";
-								}
-								push @$menu, {
-									type => 'text',
-									name => ($title || $k) . "$colon $v",
-								};
+						for my $k (sort { lc($a) cmp lc($b) || $a cmp $b } keys %tags) {
+							next if $filter_key && $k ne $filter_key;
+							my $raw_v = $tags{$k};
+							next unless defined $raw_v;
+							my $v;
+							if (ref $raw_v eq 'ARRAY') {
+								my @parts = map {
+									defined $_ ? (length($_) > 256 ? '(' . length($_) . " $bytes)" : $_) : ()
+								} @$raw_v;
+								next unless @parts;
+								$v = '[ ' . join(', ', @parts) . ' ]';
+							} else {
+								$v = (length($raw_v) > 256) ? '(' . length($raw_v) . " $bytes)" : $raw_v;
 							}
+							push @$menu, {
+								type => 'text',
+								name => ($title || $k) . "$colon $v",
+							};
+						}
 
-							if (scalar @$menu) {
-								if ($callback && ref $callback) {
-									$callback->($menu);
-									return;
-								}
-								return $menu;
+						if (scalar @$menu) {
+							if ($callback && ref $callback) {
+								$callback->($menu);
+								return;
 							}
+							return $menu;
 						}
 					}
 				}
