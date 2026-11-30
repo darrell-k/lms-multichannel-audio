@@ -1,8 +1,14 @@
-# LMS Multichannel & Bitstream Audio Plugin (`v1.2.4`)
+# LMS Multichannel & Bitstream Audio Plugin (`v1.2.5`)
 
 `MultichannelAudio` is a Lyrion / Logitech Media Server (LMS 9.0+) plugin that unlocks discrete multichannel LPCM (up to 7.1) and raw IEC 61937 HDMI bitstream passthrough (Dolby Digital Plus Atmos, Dolby TrueHD Atmos, DTS-HD Master Audio / Auro-3D) for capable Squeezelite players, featuring pure-Perl Matroska (`.mka`) container parsing, binary cluster seeking, embedded `.mka` cover art rendering, and automatic stereo downmix fallback.
 
 ---
+
+## Features in v1.2.5
+
+- **Pure-Perl MP4/M4A Metadata & Artwork Parser (`Format/MP4.pm`):** Parses ISO BMFF `moov -> udta -> meta -> ilst` atoms directly in pure Perl—including standard iTunes atoms (`©wrk`/`WORK`, `©mvn`/`MOVEMENTNAME`, `©grp`/`GROUPING`, `©wrt`/`COMPOSER`, `trkn`, `disk`, `gnre`), freeform `----:com.apple.iTunes:*` tags (`SUBTITLE`, `MUSICBRAINZ_*`), multi-value `data` atoms, and embedded `covr` artwork extraction—giving `mp4a-A9` DTS-HD MA / Auro-3D `.m4a` files full Lyrion schema parity without triggering `Audio::Scan` C/XS `bad esds box` errors.
+- **Unified Multi-Value Tagging (`Format/Matroska.pm`, `Format/MP4.pm`, `Format/Wrapper.pm`):** Preserves multi-value contributor, genre, and MusicBrainz ID arrayrefs end-to-end across both `.mka` and `.m4a`/`.mp4` containers rather than flattening or overwriting repeated tags.
+- **Embedded Artwork & Native-Parity "View Tags" for `mp4a-A9` (`Plugin.pm`):** Extends the `Slim::Utils::ImageResizer::resize` hook to extract embedded `covr` art for `skip_native` MP4/M4A files, and upgrades the `Slim::Menu::TrackInfo::tagDump` fallback to display clean raw MP4 atom keys (`AART`, `ALB`, `WRK`, `MVN`, `WRT`, `COVR`, etc.) and `[ Val1, Val2 ]` multi-value formatting without `ffprobe` container noise or duplicate keys.
 
 ## Features in v1.2.4
 
@@ -32,12 +38,13 @@
 ```
 MultichannelAudio/
 ├── Plugin.pm                          # Main plugin initialization, sync-group intersection & ImageResizer hooks
-├── install.xml                        # LMS plugin manifest (v1.2.4)
+├── install.xml                        # LMS plugin manifest (v1.2.5)
 ├── custom-convert.conf                # Transcoding, bitstream passthrough & resampling rules
 ├── custom-types.conf                  # MIME type mappings for MKA, E-AC-3, TrueHD, DTS-HD
 ├── Format/
+│   ├── MP4.pm                         # Pure-Perl MP4/M4A ilst tag & covr artwork parser
 │   ├── Matroska.pm                    # Pure-Perl Matroska EBML parser, E-AC-3 JOC parser & binary cluster searcher
-│   └── Wrapper.pm                     # Multichannel wrapper format parser & MKA cover art extractor
+│   └── Wrapper.pm                     # Multichannel wrapper format parser & MKA/MP4 cover art extractor
 └── ProtocolHandler/
     └── ProtocolHandler_Matroska.pm    # Pure-Perl mka:// stream handler & gapless chapter engine
 ```
@@ -57,7 +64,7 @@ Full end-to-end verification completed across both multichannel HDMI endpoints a
 ## Installation
 
 ### Manual Installation
-1. Download `MultichannelAudio-1.2.4.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.4) page.
+1. Download `MultichannelAudio-1.2.5.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.5) page.
 2. Unzip into your LMS Plugins directory:
    `/var/lib/squeezeboxserver/Plugins/MultichannelAudio`
 3. Restart Lyrion / Logitech Media Server:
