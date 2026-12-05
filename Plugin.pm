@@ -39,6 +39,9 @@ my %BITSTREAM_FORMAT_BYTE = (
 );
 
 my %ORIG_FORMAT_CLASS;
+my %PRIOR_TAG_CLASSES;
+my %PRIOR_LOADED_TAG_CLASSES;
+my %ADDED_TAG_CLASSES;
 my $orig_classForFormat;
 my $orig_getConvertCommand2;
 my $orig_canDirectStream;
@@ -68,7 +71,7 @@ sub initPlugin {
 
 	_installHooks();
 
-	$log->info('Plugins::MultichannelAudio initialized (Lyrion Music Server 9.1+)');
+	$log->info('Plugins::MultichannelAudio initialized (Lyrion Music Server 9.0+)');
 }
 
 sub shutdownPlugin {
@@ -146,6 +149,14 @@ sub _installHooks {
 	# Register virtual/custom types in Slim::Formats so loadTagFormatForType() succeeds during playback
 	Slim::Formats->init();
 	for my $vtype (keys %ALWAYS_INTERCEPT_TYPES) {
+		if (!exists $PRIOR_TAG_CLASSES{$vtype} && !exists $ADDED_TAG_CLASSES{$vtype}) {
+			if (exists $Slim::Formats::tagClasses{$vtype}) {
+				$PRIOR_TAG_CLASSES{$vtype}        = $Slim::Formats::tagClasses{$vtype};
+				$PRIOR_LOADED_TAG_CLASSES{$vtype} = $Slim::Formats::loadedTagClasses{$vtype};
+			} else {
+				$ADDED_TAG_CLASSES{$vtype} = 1;
+			}
+		}
 		$Slim::Formats::tagClasses{$vtype}       = 'Plugins::MultichannelAudio::Format::Wrapper';
 		$Slim::Formats::loadedTagClasses{$vtype} = 1;
 	}
@@ -190,6 +201,7 @@ sub _installHooks {
 	}
 
 	if (!$orig_isFileURL) {
+		eval { require Slim::Music::Info };
 		my $coderef = Slim::Music::Info->can('isFileURL');
 		if ($coderef) {
 			$orig_isFileURL = $coderef;
@@ -349,19 +361,12 @@ sub _installHooks {
 				$args[5] ||= 'flc';
 
 				if ($ctype eq 'mchflc') {
-					if (wantarray) {
-						my @res = $orig_getConvertCommand2->(@args);
-						if (ref $res[0] eq 'HASH' && defined $res[0]->{command}) {
-							$res[0]->{command} =~ s/-c:a\s+flac/-ac 2 -c:a flac/;
-						}
-						return @res;
-					} else {
-						my $tc = $orig_getConvertCommand2->(@args);
-						if (ref $tc eq 'HASH' && defined $tc->{command}) {
-							$tc->{command} =~ s/-c:a\s+flac/-ac 2 -c:a flac/;
-						}
-						return $tc;
+					my $is_list = wantarray;
+					my @res = $is_list ? $orig_getConvertCommand2->(@args) : (scalar $orig_getConvertCommand2->(@args));
+					if (ref $res[0] eq 'HASH' && defined $res[0]->{command}) {
+						$res[0]->{command} =~ s/-c:a\s+flac/-ac 2 -c:a flac/;
 					}
+					return $is_list ? @res : $res[0];
 				}
 
 				return $orig_getConvertCommand2->(@args);
@@ -491,9 +496,13 @@ sub _installHooks {
 					my $is_mp4 = (!$is_mka && $clean_path =~ /\.(?:m4a|mp4)$/i) ? 1 : 0;
 
 					if ($is_mp4) {
-						my $mp4_meta = eval { Plugins::MultichannelAudio::Format::MP4->parse($clean_path, { with_cover => 0 }) };
+						my $mp4_meta = eval {
+							require Plugins::MultichannelAudio::Format::MP4;
+							Plugins::MultichannelAudio::Format::MP4->parse($clean_path, { with_cover => 0 });
+						};
 						if (ref $mp4_meta eq 'HASH' && ref $mp4_meta->{raw_tags} eq 'HASH') {
-							while (my ($rk, $rv) = each %{ $mp4_meta->{raw_tags} }) {
+							for my $rk (sort keys %{ $mp4_meta->{raw_tags} }) {
+								my $rv = $mp4_meta->{raw_tags}{$rk};
 								my $dk = $rk;
 								$dk =~ s/^----:com\.apple\.iTunes://i;
 								$tags{$dk} = $rv;
@@ -605,17 +614,47 @@ sub _installHooks {
 
 sub _removeHooks {
 	no warnings 'redefine';
-	*Slim::Formats::classForFormat                      = $orig_classForFormat      if $orig_classForFormat;
-	*Slim::Player::TranscodingHelper::getConvertCommand2 = $orig_getConvertCommand2  if $orig_getConvertCommand2;
-	*Slim::Player::Squeezebox2::canDirectStream          = $orig_canDirectStream     if $orig_canDirectStream;
-	*Slim::Player::Squeezebox2::stream_s                 = $orig_stream_s            if $orig_stream_s;
-	*Slim::Utils::Scanner::Local::deleted                = $orig_local_deleted       if $orig_local_deleted;
+	*Slim::Formats::classForFormat                       = $orig_classForFormat       if $orig_classForFormat;
+	*Slim::Player::TranscodingHelper::getConvertCommand2 = $orig_getConvertCommand2   if $orig_getConvertCommand2;
+	*Slim::Player::Squeezebox2::canDirectStream          = $orig_canDirectStream      if $orig_canDirectStream;
+	*Slim::Player::Squeezebox2::stream_s                 = $orig_stream_s             if $orig_stream_s;
+	*Slim::Utils::Scanner::Local::deleted                = $orig_local_deleted        if $orig_local_deleted;
 	*Slim::Player::ProtocolHandlers::isValidRemoteHandler = $orig_isValidRemoteHandler if $orig_isValidRemoteHandler;
-	*Slim::Utils::Misc::pathFromFileURL                  = $orig_pathFromFileURL     if $orig_pathFromFileURL;
-	*Slim::Music::Info::isFileURL                        = $orig_isFileURL           if $orig_isFileURL;
-	*Slim::Utils::ImageResizer::resize                   = $orig_image_resize       if $orig_image_resize;
-	*Slim::Menu::TrackInfo::tagDump                      = $orig_tagDump            if $orig_tagDump;
-	*Slim::Menu::TrackInfo::menu                         = $orig_trackinfo_menu     if $orig_trackinfo_menu;
+	*Slim::Utils::Misc::pathFromFileURL                  = $orig_pathFromFileURL      if $orig_pathFromFileURL;
+	*Slim::Music::Info::isFileURL                        = $orig_isFileURL            if $orig_isFileURL;
+	*Slim::Utils::ImageResizer::resize                   = $orig_image_resize         if $orig_image_resize;
+	*Slim::Menu::TrackInfo::tagDump                      = $orig_tagDump              if $orig_tagDump;
+	*Slim::Menu::TrackInfo::menu                         = $orig_trackinfo_menu       if $orig_trackinfo_menu;
+
+	for my $vtype (keys %PRIOR_TAG_CLASSES) {
+		$Slim::Formats::tagClasses{$vtype} = $PRIOR_TAG_CLASSES{$vtype};
+		if (defined $PRIOR_LOADED_TAG_CLASSES{$vtype}) {
+			$Slim::Formats::loadedTagClasses{$vtype} = $PRIOR_LOADED_TAG_CLASSES{$vtype};
+		} else {
+			delete $Slim::Formats::loadedTagClasses{$vtype};
+		}
+	}
+	for my $vtype (keys %ADDED_TAG_CLASSES) {
+		delete $Slim::Formats::tagClasses{$vtype};
+		delete $Slim::Formats::loadedTagClasses{$vtype};
+	}
+
+	%PRIOR_TAG_CLASSES        = ();
+	%PRIOR_LOADED_TAG_CLASSES = ();
+	%ADDED_TAG_CLASSES        = ();
+	%ORIG_FORMAT_CLASS        = ();
+
+	$orig_classForFormat       = undef;
+	$orig_getConvertCommand2   = undef;
+	$orig_canDirectStream      = undef;
+	$orig_stream_s             = undef;
+	$orig_local_deleted        = undef;
+	$orig_isValidRemoteHandler = undef;
+	$orig_pathFromFileURL      = undef;
+	$orig_isFileURL            = undef;
+	$orig_image_resize         = undef;
+	$orig_tagDump              = undef;
+	$orig_trackinfo_menu       = undef;
 }
 
 sub playerCapabilities {
@@ -688,14 +727,14 @@ sub _readClientCap {
 sub _playerSupports {
 	my ($client, $ctype, $channels) = @_;
 	return 0 unless $client;
-	return 0 unless isMultichannelCapable($client);
+
+	my $caps = playerCapabilities($client);
+	return 0 unless ($caps->{mch} > 0 || $caps->{ec3} || $caps->{thd} || $caps->{dtshd});
 
 	my $cprefs  = $prefs->client($client);
 	my $enabled = $cprefs->get('player_enabled');
 	$enabled = 1 unless defined $enabled;
 	return 0 unless $enabled;
-
-	my $caps = playerCapabilities($client);
 
 	if ($ctype eq 'mchflc') {
 		my $max_ch = $caps->{mch} || 0;

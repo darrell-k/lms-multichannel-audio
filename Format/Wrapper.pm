@@ -225,6 +225,10 @@ sub getTag {
 			$cover_len = length($art) if defined $art;
 		}
 
+		my $use_mka_proto = ($eff_type eq 'ec3' || $eff_type eq 'thd' || $eff_type eq 'dtshd'
+			|| ($eff_type eq 'mchflc' && ($probe->{codec_id} || '') eq 'A_FLAC')
+			|| $eff_type eq 'mka') ? 1 : 0;
+
 		# Multi-chapter .mka album container
 		if (scalar(@$chapters) > 1) {
 			# Direct anchor lookup if requested for a single chapter fragment
@@ -243,10 +247,7 @@ sub getTag {
 							$ctags->{COVER_LENGTH} = $cover_len;
 							$ctags->{COVER}        = $cover_len;
 						}
-						if ($vtype && $prefs->get('append_title_tags') && $ctags->{TITLE}) {
-							my $badge = $probe->{badge};
-							$ctags->{TITLE} .= " $badge" if $badge && $ctags->{TITLE} !~ /\Q$badge\E/;
-						}
+						_appendTitleBadge($ctags, $vtype, $probe->{badge});
 						return wantarray ? ($ctags, $eff_type) : $ctags;
 					}
 				}
@@ -256,6 +257,7 @@ sub getTag {
 			$file_url =~ s/#[^#]+$//;
 			my $mka_url = $file_url;
 			$mka_url =~ s{^file://}{mka://}i;
+			my $chap_base_url = $use_mka_proto ? $mka_url : $file_url;
 
 			eval {
 				Slim::Schema->search('Track', { url => { like => "$file_url#%" } })->delete_all;
@@ -270,7 +272,7 @@ sub getTag {
 				next unless $end > $start;
 
 				my $dur      = $end - $start;
-				my $chap_url = "${mka_url}#${start}-${end}";
+				my $chap_url = "${chap_base_url}#${start}-${end}";
 				my $ctags    = _buildTagsFromProbe($path, $probe, undef, $ch->{tags}, $idx + 1);
 
 				$ctags->{CONTENT_TYPE} = $eff_type;
@@ -295,12 +297,7 @@ sub getTag {
 					$ctags->{SIZE}   = int($byterate * $dur);
 				}
 
-				if ($vtype && $prefs->get('append_title_tags') && $ctags->{TITLE}) {
-					my $badge = $probe->{badge};
-					if ($badge && $ctags->{TITLE} !~ /\Q$badge\E/) {
-						$ctags->{TITLE} .= " $badge";
-					}
-				}
+				_appendTitleBadge($ctags, $vtype, $probe->{badge});
 
 				Slim::Formats::sanitizeTagValues($ctags, $path);
 				Slim::Schema->updateOrCreate({
@@ -312,7 +309,7 @@ sub getTag {
 				$created++;
 			}
 
-			my $album_title = $probe->{tags}{ALBUM} || $probe->{tags}{TITLE};
+			my $album_title = _firstScalar($probe->{tags}{ALBUM}) // _firstScalar($probe->{tags}{TITLE});
 			if (!defined $album_title || !length $album_title) {
 				($album_title) = ($path =~ m{([^/\\]+)$});
 				$album_title =~ s/\.[^.]+$// if defined $album_title;
@@ -337,15 +334,11 @@ sub getTag {
 			$tags->{COVER}        = $cover_len;
 		}
 
-		if ($vtype && $prefs->get('append_title_tags') && $tags->{TITLE}) {
-			my $badge = $probe->{badge};
-			if ($badge && $tags->{TITLE} !~ /\Q$badge\E/) {
-				$tags->{TITLE} .= " $badge";
-			}
-		}
+		_appendTitleBadge($tags, $vtype, $probe->{badge});
 
 		# Route multichannel/bitstream single-track .mka through mka:// virtual track for direct Perl streaming
-		if ($vtype && (!defined $url || $url !~ m{^mka://}i)) {
+		# (restricting 'mchflc' to A_FLAC so non-FLAC multichannel .mka files use the file:// # FT ffmpeg rule)
+		if ($vtype && $use_mka_proto && (!defined $url || $url !~ m{^mka://}i)) {
 			my $file_url = ($url && $url =~ m{^file://}i) ? $url : Slim::Utils::Misc::fileURLFromPath($path);
 			$file_url =~ s/#[^#]+$//;
 			my $mka_url = $file_url;
@@ -379,7 +372,7 @@ sub getTag {
 			my $base_tags = {
 				CONTENT_TYPE => 'cur',
 				AUDIO        => 0,
-				TITLE        => $tags->{TITLE} || $path,
+				TITLE        => _firstScalar($tags->{TITLE}) || $path,
 			};
 			return wantarray ? ($base_tags, 'cur') : $base_tags;
 		}
@@ -414,12 +407,7 @@ sub getTag {
 		$tags->{COVER}        = $probe->{cover_len};
 	}
 
-	if ($prefs->get('append_title_tags') && $tags->{TITLE} && !ref $tags->{TITLE}) {
-		my $badge = $probe->{badge};
-		if ($badge && $tags->{TITLE} !~ /\Q$badge\E/) {
-			$tags->{TITLE} .= " $badge";
-		}
-	}
+	_appendTitleBadge($tags, $vtype, $probe->{badge});
 
 	$log->info("Classified $path -> type=$vtype ch=$channels codec=$probe->{codec} profile=$probe->{profile}");
 
@@ -760,6 +748,39 @@ sub _mp4ParseAacAscChannels {
 	return ($ch_cfg >= 1 && $ch_cfg <= 7) ? $ch_cfg : undef;
 }
 
+sub _classifyStream {
+	my ($codec, $profile, $channels, $tag_hashes_ref) = @_;
+	if ($codec eq 'truehd' && $profile =~ /atmos/) {
+		return ('thd', '[Atmos]');
+	}
+	if ($codec eq 'eac3' && $profile =~ /atmos/) {
+		return ('ec3', '[Atmos]');
+	}
+	if ($codec eq 'eac3' && $channels > 2) {
+		return ('ec3', '[E-AC-3]');
+	}
+	if ($codec eq 'dts' && $profile =~ /dts-hd ma/) {
+		my @parts;
+		if (ref $tag_hashes_ref eq 'ARRAY') {
+			for my $th (@$tag_hashes_ref) {
+				next unless ref $th eq 'HASH';
+				for my $v (values %$th) {
+					next unless defined $v;
+					push @parts, (ref $v eq 'ARRAY' ? grep { defined $_ } @$v : $v);
+				}
+			}
+		}
+		my $hint  = join(' ', @parts);
+		my $badge = ($hint =~ /auro[\s\-_]?3d/i) ? '[Auro-3D]' : '[DTS-HD MA]';
+		return ('dtshd', $badge);
+	}
+	if ($channels > 2) {
+		my $badge = ($channels == 6) ? '[5.1]' : ($channels == 8) ? '[7.1]' : "[${channels}ch]";
+		return ('mchflc', $badge);
+	}
+	return (undef, undef);
+}
+
 sub _probeFile {
 	my ($path) = @_;
 	if (defined $cached_path && $cached_path eq $path) {
@@ -782,30 +803,7 @@ sub _probeFile {
 				}
 			}
 
-			my ($vtype, $badge);
-			if ($codec eq 'truehd' && $profile =~ /atmos/) {
-				$vtype = 'thd';
-				$badge = '[Atmos]';
-			} elsif ($codec eq 'eac3' && $profile =~ /atmos/) {
-				$vtype = 'ec3';
-				$badge = '[Atmos]';
-			} elsif ($codec eq 'eac3' && $channels > 2) {
-				$vtype = 'ec3';
-				$badge = '[E-AC-3]';
-			} elsif ($codec eq 'dts' && $profile =~ /dts-hd ma/) {
-				$vtype = 'dtshd';
-				my $hint = join(' ', map { ref $_ eq 'ARRAY' ? @$_ : $_ } values %merged_tags);
-				$badge = ($hint =~ /auro[\s\-_]?3d/i) ? '[Auro-3D]' : '[DTS-HD MA]';
-			} elsif ($channels > 2) {
-				$vtype = 'mchflc';
-				if ($channels == 6) {
-					$badge = '[5.1]';
-				} elsif ($channels == 8) {
-					$badge = '[7.1]';
-				} else {
-					$badge = "[${channels}ch]";
-				}
-			}
+			my ($vtype, $badge) = _classifyStream($codec, $profile, $channels, [\%merged_tags]);
 
 			my $result = {
 				channels       => $channels,
@@ -878,30 +876,6 @@ sub _probeFile {
 	my $rate     = int($audio_stream->{sample_rate} || 0);
 	my $bps      = int($audio_stream->{bits_per_raw_sample} || $audio_stream->{bits_per_sample} || 0);
 
-	my ($vtype, $badge);
-	if ($codec eq 'truehd' && $profile =~ /atmos/) {
-		$vtype = 'thd';
-		$badge = '[Atmos]';
-	} elsif ($codec eq 'eac3' && $profile =~ /atmos/) {
-		$vtype = 'ec3';
-		$badge = '[Atmos]';
-	} elsif ($codec eq 'dts' && $profile =~ /dts-hd ma/) {
-		$vtype = 'dtshd';
-		my $ftags = $data->{format}{tags} || {};
-		my $stags = $audio_stream->{tags} || {};
-		my $hint  = join(' ', values %$ftags, values %$stags);
-		$badge = ($hint =~ /auro[\s\-_]?3d/i) ? '[Auro-3D]' : '[DTS-HD MA]';
-	} elsif ($channels > 2) {
-		$vtype = 'mchflc';
-		if ($channels == 6) {
-			$badge = '[5.1]';
-		} elsif ($channels == 8) {
-			$badge = '[7.1]';
-		} else {
-			$badge = "[${channels}ch]";
-		}
-	}
-
 	my %merged_tags;
 	if (ref $data->{format}{tags} eq 'HASH') {
 		while (my ($k, $v) = each %{ $data->{format}{tags} }) {
@@ -933,6 +907,11 @@ sub _probeFile {
 		}
 	}
 
+	my ($vtype, $badge) = _classifyStream(
+		$codec, $profile, $channels,
+		[\%merged_tags, $data->{format}{tags}, $audio_stream->{tags}]
+	);
+
 	my $chapters = (ref $data->{chapters} eq 'ARRAY') ? $data->{chapters} : [];
 	my $secs     = ($data->{format}{duration} || $audio_stream->{duration} || 0) + 0;
 	my $bitrate  = int($audio_stream->{bit_rate} || $data->{format}{bit_rate} || 0);
@@ -962,35 +941,56 @@ sub _probeFile {
 }
 
 my %TAG_ALIASES = (
-	'ALBUM_ARTIST'                => 'ALBUMARTIST',
-	'ALBUM ARTIST'                => 'ALBUMARTIST',
-	'MUSICBRAINZ_ALBUMARTIST'     => 'ALBUMARTIST',
-	'MUSICBRAINZ ALBUM ARTIST'    => 'ALBUMARTIST',
-	'MUSICBRAINZ_SORTNAME'        => 'ARTISTSORT',
-	'MUSICBRAINZ SORTNAME'        => 'ARTISTSORT',
-	'DESCRIPTION'                 => 'COMMENT',
-	'SETSUBTITLE'                 => 'DISCSUBTITLE',
-	'UNSYNCEDLYRICS'              => 'LYRICS',
-	'DISCTOTAL'                   => 'DISCC',
-	'TOTALDISCS'                  => 'DISCC',
-	'TOTAL_PARTS'                 => 'DISCC',
-	'MUSICBRAINZ_TRACKID'         => 'MUSICBRAINZ_ID',
-	'MUSICBRAINZ TRACK ID'        => 'MUSICBRAINZ_ID',
-	'MUSICBRAINZ_ALBUMID'         => 'MUSICBRAINZ_ALBUM_ID',
-	'MUSICBRAINZ ALBUM ID'        => 'MUSICBRAINZ_ALBUM_ID',
-	'MUSICBRAINZ_ARTISTID'        => 'MUSICBRAINZ_ARTIST_ID',
-	'MUSICBRAINZ ARTIST ID'       => 'MUSICBRAINZ_ARTIST_ID',
-	'MUSICBRAINZ_ALBUMARTISTID'   => 'MUSICBRAINZ_ALBUMARTIST_ID',
-	'MUSICBRAINZ ALBUM ARTIST ID' => 'MUSICBRAINZ_ALBUMARTIST_ID',
-	'MUSICBRAINZ_ALBUMSTATUS'     => 'MUSICBRAINZ_ALBUM_STATUS',
-	'MUSICBRAINZ ALBUM STATUS'    => 'MUSICBRAINZ_ALBUM_STATUS',
-	'MUSICBRAINZ_TRMID'           => 'MUSICBRAINZ_TRM_ID',
-	'MUSICBRAINZ TRM ID'          => 'MUSICBRAINZ_TRM_ID',
-	'MUSICBRAINZ_ALBUMTYPE'       => 'RELEASETYPE',
-	'MUSICBRAINZ_ALBUM_TYPE'      => 'RELEASETYPE',
-	'MUSICBRAINZ ALBUM TYPE'      => 'RELEASETYPE',
-	'REPLAY GAIN'                 => 'REPLAYGAIN_TRACK_GAIN',
-	'PEAK LEVEL'                  => 'REPLAYGAIN_TRACK_PEAK',
+	'ALBUM_ARTIST'                 => 'ALBUMARTIST',
+	'ALBUM ARTIST'                 => 'ALBUMARTIST',
+	'MUSICBRAINZ_ALBUMARTIST'      => 'ALBUMARTIST',
+	'MUSICBRAINZ ALBUM ARTIST'     => 'ALBUMARTIST',
+	'MUSICBRAINZ_SORTNAME'         => 'ARTISTSORT',
+	'MUSICBRAINZ SORTNAME'         => 'ARTISTSORT',
+	'TITLE_SORT'                   => 'TITLESORT',
+	'ALBUM_SORT'                   => 'ALBUMSORT',
+	'ARTIST_SORT'                  => 'ARTISTSORT',
+	'ALBUMARTIST_SORT'             => 'ALBUMARTISTSORT',
+	'ALBUM_ARTIST_SORT'            => 'ALBUMARTISTSORT',
+	'COMPOSER_SORT'                => 'COMPOSERSORT',
+	'CONTENT_GROUP'                => 'GROUPING',
+	'DESCRIPTION'                  => 'COMMENT',
+	'SETSUBTITLE'                  => 'DISCSUBTITLE',
+	'SET_PART_TITLE'               => 'DISCSUBTITLE',
+	'DISC_SUBTITLE'                => 'DISCSUBTITLE',
+	'UNSYNCEDLYRICS'               => 'LYRICS',
+	'DISCTOTAL'                    => 'DISCC',
+	'TOTALDISCS'                   => 'DISCC',
+	'TOTAL_PARTS'                  => 'DISCC',
+	'TOTALTRACKS'                  => 'TRACKTOTAL',
+	'TOTAL_TRACKS'                 => 'TRACKTOTAL',
+	'MOVEMENT_NAME'                => 'MOVEMENTNAME',
+	'MOVEMENT_NUMBER'              => 'MOVEMENTNUM',
+	'MOVEMENT_TOTAL'               => 'MOVEMENTTOTAL',
+	'CATALOG_NUMBER'               => 'CATALOGNUMBER',
+	'CATALOGUE_NUMBER'             => 'CATALOGNUMBER',
+	'PUBLISHER'                    => 'LABEL',
+	'ORGANIZATION'                 => 'LABEL',
+	'RELEASE_TYPE'                 => 'RELEASETYPE',
+	'MUSICBRAINZ_TRACKID'          => 'MUSICBRAINZ_ID',
+	'MUSICBRAINZ TRACK ID'         => 'MUSICBRAINZ_ID',
+	'MUSICBRAINZ_ALBUMID'          => 'MUSICBRAINZ_ALBUM_ID',
+	'MUSICBRAINZ ALBUM ID'         => 'MUSICBRAINZ_ALBUM_ID',
+	'MUSICBRAINZ_ARTISTID'         => 'MUSICBRAINZ_ARTIST_ID',
+	'MUSICBRAINZ ARTIST ID'        => 'MUSICBRAINZ_ARTIST_ID',
+	'MUSICBRAINZ_ALBUMARTISTID'    => 'MUSICBRAINZ_ALBUMARTIST_ID',
+	'MUSICBRAINZ ALBUM ARTIST ID'  => 'MUSICBRAINZ_ALBUMARTIST_ID',
+	'MUSICBRAINZ_RELEASEGROUPID'   => 'MUSICBRAINZ_RELEASEGROUP_ID',
+	'MUSICBRAINZ RELEASE GROUP ID' => 'MUSICBRAINZ_RELEASEGROUP_ID',
+	'MUSICBRAINZ_ALBUMSTATUS'      => 'MUSICBRAINZ_ALBUM_STATUS',
+	'MUSICBRAINZ ALBUM STATUS'     => 'MUSICBRAINZ_ALBUM_STATUS',
+	'MUSICBRAINZ_TRMID'            => 'MUSICBRAINZ_TRM_ID',
+	'MUSICBRAINZ TRM ID'           => 'MUSICBRAINZ_TRM_ID',
+	'MUSICBRAINZ_ALBUMTYPE'        => 'RELEASETYPE',
+	'MUSICBRAINZ_ALBUM_TYPE'       => 'RELEASETYPE',
+	'MUSICBRAINZ ALBUM TYPE'       => 'RELEASETYPE',
+	'REPLAY GAIN'                  => 'REPLAYGAIN_TRACK_GAIN',
+	'PEAK LEVEL'                   => 'REPLAYGAIN_TRACK_PEAK',
 );
 
 my %REPLAYGAIN_KEYS = map { $_ => 1 } (
@@ -998,6 +998,7 @@ my %REPLAYGAIN_KEYS = map { $_ => 1 } (
 	'REPLAYGAIN_TRACK_PEAK',
 	'REPLAYGAIN_ALBUM_GAIN',
 	'REPLAYGAIN_ALBUM_PEAK',
+	'REPLAYGAIN_REFERENCE_LOUDNESS',
 	'REPLAY GAIN',
 	'PEAK LEVEL',
 	'MEDIA JUKEBOX: ALBUM GAIN',
@@ -1019,6 +1020,15 @@ my %SKIP_PASSTHROUGH_KEYS = map { $_ => 1 } (
 	),
 );
 
+sub _isReplayGainKey {
+	my ($k) = @_;
+	return 0 unless defined $k;
+	my $uc = uc($k);
+	return 1 if $REPLAYGAIN_KEYS{$uc};
+	return 1 if $uc =~ /^(?:REPLAYGAIN_|R128_|ITUNNORM$)/;
+	return 0;
+}
+
 sub _hasTagValue {
 	my ($v) = @_;
 	return 0 unless defined $v;
@@ -1031,6 +1041,35 @@ sub _firstScalar {
 	return undef unless defined $v;
 	return $v->[0] if ref $v eq 'ARRAY';
 	return $v;
+}
+
+sub _appendTitleBadge {
+	my ($tags, $vtype, $badge) = @_;
+	return unless $vtype && $badge && $prefs->get('append_title_tags');
+	my $t = $tags->{TITLE};
+	return unless _hasTagValue($t);
+	if (ref $t eq 'ARRAY') {
+		my @copy = @$t;
+		if (defined $copy[0] && length($copy[0]) && $copy[0] !~ /\Q$badge\E/) {
+			$copy[0] = "$copy[0] $badge";
+			$tags->{TITLE} = \@copy;
+		}
+	} elsif ($t !~ /\Q$badge\E/) {
+		$tags->{TITLE} = "$t $badge";
+	}
+}
+
+sub _normalizeCompilationFlag {
+	my ($href) = @_;
+	return unless ref $href eq 'HASH' && exists $href->{COMPILATION};
+	my $cv = _firstScalar($href->{COMPILATION});
+	if (!defined $cv || $cv eq '') {
+		delete $href->{COMPILATION};
+	} elsif ($cv =~ /^(?:1|yes|true|y)$/i) {
+		$href->{COMPILATION} = 1;
+	} elsif ($cv =~ /^(?:0|no|false|n)$/i) {
+		$href->{COMPILATION} = 0;
+	}
 }
 
 sub _buildTagsFromProbe {
@@ -1053,40 +1092,51 @@ sub _buildTagsFromProbe {
 		|| $codec eq 'truehd' || $codec eq 'eac3' || $codec eq 'ac3' || $codec =~ /^dts/
 	) ? 1 : 0;
 
-	# Normalize format/tagger aliases into Lyrion canonical keys
-	while (my ($alias, $canon) = each %TAG_ALIASES) {
+	# Normalize format/tagger aliases into Lyrion canonical keys in deterministic key order
+	for my $alias (sort keys %TAG_ALIASES) {
+		my $canon = $TAG_ALIASES{$alias};
 		if (_hasTagValue($pt{$alias}) && !_hasTagValue($pt{$canon})) {
 			$pt{$canon} = $pt{$alias};
 		}
 	}
 
-	# Never pass ReplayGain tags on bitstream formats (TrueHD, E-AC-3, AC-3, DTS)
+	# Never pass ReplayGain / R128 / iTunNORM tags on bitstream formats (TrueHD, E-AC-3, AC-3, DTS)
 	# to prevent any accidental gain scaling / white noise on AVR passthrough.
 	if ($is_bitstream) {
-		for my $rg (keys %REPLAYGAIN_KEYS) {
-			delete $pt{$rg};
-			delete $tags{$rg};
+		for my $k (keys %pt) {
+			delete $pt{$k} if _isReplayGainKey($k);
+		}
+		for my $k (keys %tags) {
+			delete $tags{$k} if _isReplayGainKey($k);
 		}
 	}
 
+	_normalizeCompilationFlag(\%pt);
+	_normalizeCompilationFlag(\%tags);
+
 	# Disc number and disc count (supports "1/3" or separate DISC/DISCNUMBER + DISCC)
-	if (!defined $tags{DISC}) {
+	if (!_hasTagValue($tags{DISC})) {
 		my $dval = _firstScalar($pt{DISC} // $pt{DISCNUMBER});
 		if (defined $dval && $dval =~ /^(\d+)\s*\/\s*(\d+)/) {
-			$tags{DISC}   = int($1);
-			$tags{DISCC} //= int($2);
+			$tags{DISC}  = int($1);
+			$tags{DISCC} = int($2) if !_hasTagValue($tags{DISCC});
 		} elsif (defined $dval && $dval =~ /^(\d+)/) {
 			$tags{DISC} = int($1);
 		}
 	}
-	if (!defined $tags{DISCC}) {
+	if (!_hasTagValue($tags{DISCC})) {
 		my $dc = _firstScalar($pt{DISCC});
 		if (defined $dc && $dc =~ /^(\d+)/) {
 			$tags{DISCC} = int($1);
+		} else {
+			my $dval = _firstScalar($pt{DISC} // $pt{DISCNUMBER});
+			if (defined $dval && $dval =~ /^\d+\s*\/\s*(\d+)/) {
+				$tags{DISCC} = int($1);
+			}
 		}
 	}
 
-	if (!defined $tags{YEAR}) {
+	if (!_hasTagValue($tags{YEAR})) {
 		for my $dkey (qw(YEAR DATE DATE_RECORDED DATE_RELEASED ORIGINAL_DATE ORIGINALDATE ORIGINALYEAR)) {
 			my $dv = _firstScalar($pt{$dkey});
 			if (defined $dv && $dv =~ /^(\d{4})/) {
@@ -1096,12 +1146,26 @@ sub _buildTagsFromProbe {
 		}
 	}
 
-	if (!defined $tags{TRACKNUM}) {
+	if (!_hasTagValue($tags{TRACKNUM})) {
 		my $trk = _firstScalar($pt{TRACKNUM} // $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER});
-		if (defined $trk && $trk =~ /^(\d+)/) {
+		if (defined $trk && $trk =~ /^(\d+)\s*\/\s*(\d+)/) {
+			$tags{TRACKNUM}   = int($1);
+			$tags{TRACKTOTAL} = int($2) if !_hasTagValue($tags{TRACKTOTAL});
+		} elsif (defined $trk && $trk =~ /^(\d+)/) {
 			$tags{TRACKNUM} = int($1);
 		} elsif (defined $chap_num) {
 			$tags{TRACKNUM} = int($chap_num);
+		}
+	}
+	if (!_hasTagValue($tags{TRACKTOTAL})) {
+		my $tt = _firstScalar($pt{TRACKTOTAL});
+		if (defined $tt && $tt =~ /^(\d+)/) {
+			$tags{TRACKTOTAL} = int($1);
+		} else {
+			my $trk = _firstScalar($pt{TRACKNUM} // $pt{TRACK} // $pt{TRACKNUMBER} // $pt{PART_NUMBER});
+			if (defined $trk && $trk =~ /^\d+\s*\/\s*(\d+)/) {
+				$tags{TRACKTOTAL} = int($1);
+			}
 		}
 	}
 
@@ -1110,9 +1174,9 @@ sub _buildTagsFromProbe {
 		next unless _hasTagValue($v);
 		next if $k =~ /^_/;
 		next if $SKIP_PASSTHROUGH_KEYS{$k};
-		next if $is_bitstream && $REPLAYGAIN_KEYS{$k};
-		next if $k eq 'DISC' || $k eq 'DISCC' || $k eq 'YEAR' || $k eq 'TRACKNUM';
-		$tags{$k} //= $v;
+		next if $is_bitstream && _isReplayGainKey($k);
+		next if $k eq 'DISC' || $k eq 'DISCC' || $k eq 'YEAR' || $k eq 'TRACKNUM' || $k eq 'TRACKTOTAL';
+		$tags{$k} = $v if !_hasTagValue($tags{$k});
 	}
 
 	if (!_hasTagValue($tags{TITLE})) {
