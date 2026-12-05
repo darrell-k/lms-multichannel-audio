@@ -1,8 +1,15 @@
-# LMS Multichannel & Bitstream Audio Plugin (`v1.2.5`)
+# LMS Multichannel & Bitstream Audio Plugin (`v1.2.6`)
 
 `MultichannelAudio` is a Lyrion / Logitech Media Server (LMS 9.0+) plugin that unlocks discrete multichannel LPCM (up to 7.1) and raw IEC 61937 HDMI bitstream passthrough (Dolby Digital Plus Atmos, Dolby TrueHD Atmos, DTS-HD Master Audio / Auro-3D) for capable Squeezelite players, featuring pure-Perl Matroska (`.mka`) container parsing, binary cluster seeking, embedded `.mka` cover art rendering, and automatic stereo downmix fallback.
 
 ---
+
+## Features in v1.2.6
+
+- **Scanner I/O & Memory Optimization (`Format/Matroska.pm`, `Format/MP4.pm`, `Format/Wrapper.pm`):** Seek-based Matroska `Attachments` inspection records exact `cover_len` without reading multi-MB image payloads during library scans; `cover_only` fast paths accelerate `ImageResizer` artwork extraction; single-`read` MP4 `ilst` item parsing and `stat`-keyed (`path|size|mtime`) caches eliminate redundant file opens, per-chapter `stat()` syscalls, and in-memory cover art retention.
+- **Unified ISO BMFF Stream Inspector (`Format/MP4.pm`, `Format/Wrapper.pm`, `Plugin.pm`):** Consolidates ISO BMFF `stsd`/`esds`/`alac`/AAC `AudioSpecificConfig` inspection into `Format::MP4->peek_info()` with a bounded `stat`-keyed cache shared across scanning, artwork extraction, and **View Tags**.
+- **Matroska Streaming Hot-Path Optimization (`ProtocolHandler/ProtocolHandler_Matroska.pm`):** Replaces per-block `tell()` and backward `seek()` syscalls with forward-only `preroll_done` gating and constant syncword matching, reducing streaming syscall overhead while preserving bit-accurate gapless chapter transitions and TrueHD (`0xF8726FBA`) / E-AC-3 (`0x0B77`) syncword alignment.
+- **Tag Normalization, Parser Hardening & Hook Lifecycle (`Plugin.pm`, `Format/Wrapper.pm`, `Format/MP4.pm`, `Format/Matroska.pm`):** Expands classical/Picard/Matroska tag aliases, splits `"N/M"` track strings into `TRACKNUM` + `TRACKTOTAL`, normalizes boolean `COMPILATION` strings, strips leading UTF-8/UTF-16 BOMs and wildcard `REPLAYGAIN_*`/`R128_*`/`ITUNNORM` tags on bitstreams, follows chained Matroska `SeekHead` pointers, finalizes `Cues` timestamps using `TimecodeScale`, and cleanly restores `%Slim::Formats::tagClasses` on plugin shutdown/re-init.
 
 ## Features in v1.2.5
 
@@ -38,11 +45,11 @@
 ```
 MultichannelAudio/
 ├── Plugin.pm                          # Main plugin initialization, sync-group intersection & ImageResizer hooks
-├── install.xml                        # LMS plugin manifest (v1.2.5)
+├── install.xml                        # LMS plugin manifest (v1.2.6)
 ├── custom-convert.conf                # Transcoding, bitstream passthrough & resampling rules
 ├── custom-types.conf                  # MIME type mappings for MKA, E-AC-3, TrueHD, DTS-HD
 ├── Format/
-│   ├── MP4.pm                         # Pure-Perl MP4/M4A ilst tag & covr artwork parser
+│   ├── MP4.pm                         # Pure-Perl MP4/M4A stream inspector, ilst tag & covr artwork parser
 │   ├── Matroska.pm                    # Pure-Perl Matroska EBML parser, E-AC-3 JOC parser & binary cluster searcher
 │   └── Wrapper.pm                     # Multichannel wrapper format parser & MKA/MP4 cover art extractor
 └── ProtocolHandler/
@@ -64,7 +71,7 @@ Full end-to-end verification completed across both multichannel HDMI endpoints a
 ## Installation
 
 ### Manual Installation
-1. Download `MultichannelAudio-1.2.5.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.5) page.
+1. Download `MultichannelAudio-1.2.6.zip` from the [Releases](https://github.com/gorman42/lms-multichannel-audio/releases/tag/v1.2.6) page.
 2. Unzip into your LMS Plugins directory:
    `/var/lib/squeezeboxserver/Plugins/MultichannelAudio`
 3. Restart Lyrion / Logitech Media Server:
@@ -73,7 +80,7 @@ Full end-to-end verification completed across both multichannel HDMI endpoints a
 ### Repository Installation
 Add the following repository URL in LMS under **Settings > Plugins > Additional Repositories**:
 ```
-[https://raw.githubusercontent.com/gorman42/lms-multichannel-audio/main/repo.xml](https://raw.githubusercontent.com/gorman42/lms-multichannel-audio/main/repo.xml)
+https://raw.githubusercontent.com/gorman42/lms-multichannel-audio/main/repo.xml
 ```
 
 ---
