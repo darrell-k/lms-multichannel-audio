@@ -234,7 +234,7 @@ sub _installHooks {
 					} elsif ($file =~ /\.(?:m4a|mp4)(?:#[^#]+)?$/i) {
 						my $mp4_path = $file;
 						$mp4_path =~ s/#[^#]+$//;
-						my $mp4_info = Plugins::MultichannelAudio::Format::Wrapper::_peekMp4Info($mp4_path);
+						my $mp4_info = Plugins::MultichannelAudio::Format::MP4->peek_info($mp4_path);
 						if ($mp4_info && $mp4_info->{skip_native}) {
 							my $art = Plugins::MultichannelAudio::Format::Wrapper::_extractMp4CoverArt($mp4_path);
 							if (defined $art && length($art) > 0) {
@@ -472,8 +472,8 @@ sub _installHooks {
 
 				my $is_mka = ($clean_path =~ /\.mka$/i) ? 1 : 0;
 				my $skip_native = 0;
-				if (!$is_mka && $clean_path =~ /\.(?:m4a|mp4)$/i && -f $clean_path) {
-					my $mp4_info = Plugins::MultichannelAudio::Format::Wrapper::_peekMp4Info($clean_path);
+				if (!$is_mka && $clean_path =~ /\.(?:m4a|mp4)$/i) {
+					my $mp4_info = Plugins::MultichannelAudio::Format::MP4->peek_info($clean_path);
 					$skip_native = 1 if $mp4_info && $mp4_info->{skip_native};
 				}
 
@@ -519,17 +519,13 @@ sub _installHooks {
 							%tags = %{ $probe->{tags} || {} };
 
 							# Merge matching chapter tags for multi-chapter .mka#start-end URLs
-							if ($is_mka && defined $anchor && $anchor =~ /^([\d.]+)-([\d.]+)$/ && ref $probe->{chapters} eq 'ARRAY') {
-								my $a_start = $1 + 0;
-								for my $ch (@{ $probe->{chapters} }) {
-									my $cs = ($ch->{start_time} // 0) + 0;
-									my $ce = ($ch->{end_time}   // 0) + 0;
-									if (abs($cs - $a_start) < 0.05 && $ce > $cs && ref $ch->{tags} eq 'HASH') {
-										delete $tags{TITLE};
-										while (my ($ck, $cv) = each %{ $ch->{tags} }) {
-											$tags{ uc($ck) } = $cv if defined $cv && (ref $cv eq 'ARRAY' ? scalar(@$cv) : length($cv));
-										}
-										last;
+							if ($is_mka && defined $anchor && ref $probe->{chapters} eq 'ARRAY') {
+								my $ch = Plugins::MultichannelAudio::Format::Matroska->find_chapter_for_anchor($probe->{chapters}, $anchor);
+								if ($ch && ref $ch->{tags} eq 'HASH') {
+									delete $tags{TITLE};
+									for my $ck (sort keys %{ $ch->{tags} }) {
+										my $cv = $ch->{tags}{$ck};
+										$tags{ uc($ck) } = $cv if defined $cv && (ref $cv eq 'ARRAY' ? scalar(@$cv) : length($cv));
 									}
 								}
 							}
