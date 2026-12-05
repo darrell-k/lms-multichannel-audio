@@ -33,8 +33,8 @@ my %CANDIDATE_EXT_TO_NATIVE = (
 	wvp   => 'wvp',
 );
 
-# Single-entry scan cache to avoid duplicate ffprobe invocations for the same file
-my ($cached_path, $cached_probe);
+# Single-entry stat-keyed scan cache ("path|size|mtime") to avoid duplicate probes for the same file
+my ($cached_probe_key, $cached_probe);
 
 sub _ensureNativeLoaded {
 	my ($native) = @_;
@@ -102,25 +102,20 @@ sub _extractMkaCoverArt {
 	my ($path) = @_;
 	return undef unless defined $path && -f $path;
 
-	if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH' && defined $cached_probe->{cover_art}) {
-		return length($cached_probe->{cover_art}) > 0 ? $cached_probe->{cover_art} : undef;
-	}
-
-	my $meta = eval { Plugins::MultichannelAudio::Format::Matroska->parse($path, { with_cover => 1 }) };
+	my $meta = eval { Plugins::MultichannelAudio::Format::Matroska->parse($path, { with_cover => 1, cover_only => 1 }) };
 	if ($meta) {
-		if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH') {
-			$cached_probe->{cover_art} = $meta->{cover_art} // '';
-		}
-		return (defined $meta->{cover_art} && length($meta->{cover_art}) > 0) ? $meta->{cover_art} : undef;
+		return $meta->{cover_art} if defined $meta->{cover_art} && length($meta->{cover_art}) > 0;
+		return undef unless $meta->{has_video_cover};
 	}
 
+	# Fallback when cover art is stored as a video stream (track_type == 1) or EBML header parse failed
 	my $ffprobe = $prefs->get('ffprobe_path') || 'ffprobe';
 	my $ffmpeg  = $ffprobe;
 	$ffmpeg =~ s/ffprobe(\.exe)?$/ffmpeg$1/i;
 	$ffmpeg = 'ffmpeg' if $ffmpeg eq $ffprobe;
 	my $bin = Slim::Utils::Misc::findbin($ffmpeg) || $ffmpeg;
 
-	open my $pipe, '-|', $bin, '-v', 'quiet', '-i', $path, '-map', '0:v:0', '-c:v', 'copy', '-f', 'image2pipe', '-'
+	open my $pipe, '-|', $bin, '-v', 'quiet', '-i', $path, '-map', '0:v:0', '-frames:v', '1', '-c:v', 'copy', '-f', 'image2pipe', '-'
 		or return undef;
 	binmode $pipe;
 	local $/;
@@ -134,14 +129,7 @@ sub _extractMp4CoverArt {
 	my ($path) = @_;
 	return undef unless defined $path && -f $path;
 
-	if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH' && defined $cached_probe->{cover_art}) {
-		return length($cached_probe->{cover_art}) > 0 ? $cached_probe->{cover_art} : undef;
-	}
-
 	my $art = eval { Plugins::MultichannelAudio::Format::MP4->extract_cover($path) };
-	if (defined $cached_path && $cached_path eq $path && ref $cached_probe eq 'HASH') {
-		$cached_probe->{cover_art} = defined $art ? $art : '';
-	}
 	return (defined $art && length($art) > 0) ? $art : undef;
 }
 
@@ -219,8 +207,8 @@ sub getTag {
 	if ($is_mka) {
 		my $eff_type  = $vtype || 'mka';
 		my $chapters  = $probe->{chapters} || [];
-		my $cover_len = 0;
-		if ($probe->{has_cover}) {
+		my $cover_len = $probe->{cover_len} || 0;
+		if (!$cover_len && $probe->{has_cover}) {
 			my $art = _extractMkaCoverArt($path);
 			$cover_len = length($art) if defined $art;
 		}
@@ -232,24 +220,21 @@ sub getTag {
 		# Multi-chapter .mka album container
 		if (scalar(@$chapters) > 1) {
 			# Direct anchor lookup if requested for a single chapter fragment
-			if (defined $anchor && $anchor =~ /^([\d.]+)-([\d.]+)$/) {
-				my ($a_start, $a_end) = ($1 + 0, $2 + 0);
-				for my $idx (0 .. $#$chapters) {
-					my $ch = $chapters->[$idx];
-					my $cs = ($ch->{start_time} // 0) + 0;
-					my $ce = ($ch->{end_time}   // 0) + 0;
-					if (abs($cs - $a_start) < 0.05 && $ce > $cs) {
-						my $ctags = _buildTagsFromProbe($path, $probe, undef, $ch->{tags}, $idx + 1);
-						$ctags->{CONTENT_TYPE} = $eff_type;
-						$ctags->{CHANNELS}     = $channels;
-						$ctags->{SECS}         = $ce - $cs;
-						if ($cover_len) {
-							$ctags->{COVER_LENGTH} = $cover_len;
-							$ctags->{COVER}        = $cover_len;
-						}
-						_appendTitleBadge($ctags, $vtype, $probe->{badge});
-						return wantarray ? ($ctags, $eff_type) : $ctags;
+			if (defined $anchor) {
+				my ($ch, $idx) = Plugins::MultichannelAudio::Format::Matroska->find_chapter_for_anchor($chapters, $anchor);
+				if ($ch) {
+					my $cs    = ($ch->{start_time} // 0) + 0;
+					my $ce    = ($ch->{end_time}   // 0) + 0;
+					my $ctags = _buildTagsFromProbe($path, $probe, undef, $ch->{tags}, $idx + 1);
+					$ctags->{CONTENT_TYPE} = $eff_type;
+					$ctags->{CHANNELS}     = $channels;
+					$ctags->{SECS}         = $ce - $cs;
+					if ($cover_len) {
+						$ctags->{COVER_LENGTH} = $cover_len;
+						$ctags->{COVER}        = $cover_len;
 					}
+					_appendTitleBadge($ctags, $vtype, $probe->{badge});
+					return wantarray ? ($ctags, $eff_type) : $ctags;
 				}
 			}
 
@@ -420,6 +405,7 @@ sub _urlToPath {
 	if ($url =~ m{^(?:file|mka)://}i) {
 		my $furl = $url;
 		$furl =~ s{^mka://}{file://}i;
+		$furl =~ s/#[^#]+$//;
 		return Slim::Utils::Misc::pathFromFileURL($furl);
 	}
 	return $url;
@@ -783,12 +769,19 @@ sub _classifyStream {
 
 sub _probeFile {
 	my ($path) = @_;
-	if (defined $cached_path && $cached_path eq $path) {
+	return undef unless defined $path;
+
+	my @st = stat($path);
+	return undef unless @st && -f _;
+	my ($fsize, $fmtime) = ($st[7] || 0, $st[9] || 0);
+	my $cache_key = "$path|$fsize|$fmtime";
+
+	if (defined $cached_probe_key && $cached_probe_key eq $cache_key) {
 		return $cached_probe;
 	}
 
 	if ($path =~ /\.mka$/i) {
-		my $meta = eval { Plugins::MultichannelAudio::Format::Matroska->parse($path) };
+		my $meta = eval { Plugins::MultichannelAudio::Format::Matroska->parse($path, { file_size => $fsize }) };
 		if ($meta) {
 			my $channels = int($meta->{channels} || 2);
 			my $codec    = lc($meta->{codec} || '');
@@ -814,7 +807,9 @@ sub _probeFile {
 				sample_size    => $bps,
 				secs           => ($meta->{secs} || 0) + 0,
 				bitrate        => int($meta->{bitrate} || 0),
-				size           => int($meta->{size} || (-s $path) || 0),
+				size           => int($meta->{size} || $fsize || 0),
+				filesize       => $fsize,
+				mtime          => $fmtime,
 				tags           => \%merged_tags,
 				chapters       => $meta->{chapters} || [],
 				cues           => $meta->{cues} || [],
@@ -824,12 +819,13 @@ sub _probeFile {
 				timecode_scale => $meta->{timecode_scale},
 				track_number   => $meta->{track_number},
 				has_cover      => $meta->{has_cover} ? 1 : 0,
+				cover_len      => int($meta->{cover_len} || 0),
 				virtual_type   => $vtype,
 				badge          => $badge,
 			};
 
-			$cached_path  = $path;
-			$cached_probe = $result;
+			$cached_probe_key = $cache_key;
+			$cached_probe     = $result;
 
 			return $result;
 		}
@@ -915,7 +911,7 @@ sub _probeFile {
 	my $chapters = (ref $data->{chapters} eq 'ARRAY') ? $data->{chapters} : [];
 	my $secs     = ($data->{format}{duration} || $audio_stream->{duration} || 0) + 0;
 	my $bitrate  = int($audio_stream->{bit_rate} || $data->{format}{bit_rate} || 0);
-	my $size     = int($data->{format}{size} || (-s $path) || 0);
+	my $size     = int($data->{format}{size} || $fsize || 0);
 
 	my $result = {
 		channels     => $channels,
@@ -926,6 +922,8 @@ sub _probeFile {
 		secs         => $secs,
 		bitrate      => $bitrate,
 		size         => $size,
+		filesize     => $fsize,
+		mtime        => $fmtime,
 		tags         => \%merged_tags,
 		chapters     => $chapters,
 		has_cover    => $has_cover ? 1 : 0,
@@ -934,8 +932,8 @@ sub _probeFile {
 		badge        => $badge,
 	};
 
-	$cached_path  = $path;
-	$cached_probe = $result;
+	$cached_probe_key = $cache_key;
+	$cached_probe     = $result;
 
 	return $result;
 }
@@ -1195,8 +1193,11 @@ sub _buildTagsFromProbe {
 	$tags{SECS}       ||= $probe->{secs} if $probe->{secs};
 	$tags{BITRATE}    ||= $probe->{bitrate} if $probe->{bitrate};
 	$tags{SIZE}       ||= $probe->{size} if $probe->{size};
-	if (defined $path && -f $path) {
-		my ($fsize, $fmtime) = (stat($path))[7, 9];
+	if (defined $probe->{filesize} && defined $probe->{mtime}) {
+		$tags{FILESIZE}  ||= $probe->{filesize};
+		$tags{TIMESTAMP} ||= $probe->{mtime};
+	} elsif (defined $path && -f $path) {
+		my ($fsize, $fmtime) = (stat(_))[7, 9];
 		$tags{FILESIZE}  ||= $fsize  if defined $fsize;
 		$tags{TIMESTAMP} ||= $fmtime if defined $fmtime;
 	}
