@@ -4,7 +4,7 @@ use strict;
 use warnings;
 
 use Encode ();
-use Fcntl qw(SEEK_SET SEEK_END);
+use Fcntl qw(SEEK_SET);
 
 # Standard ID3v1 genre table (0-based; MP4 'gnre' atom stores 1-based index)
 my @ID3V1_GENRES = (
@@ -173,18 +173,20 @@ sub peek_info {
 }
 
 # Parse MP4/M4A metadata atoms (moov/udta/meta/ilst and moov/meta/ilst) and optional cover art.
-# Options: { with_cover => 0|1 }
+# Options: { with_cover => 0|1, cover_only => 0|1, file_size => $bytes }
 sub parse {
 	my ($class, $path, $opts) = @_;
 	$opts ||= {};
-	return undef unless defined $path && -f $path;
+	return undef unless defined $path;
+
+	my $file_size = $opts->{file_size};
+	if (!defined $file_size) {
+		return undef unless -f $path;
+		$file_size = -s _;
+	}
+	return undef unless $file_size && $file_size > 16;
 
 	open my $fh, '<:raw', $path or return undef;
-	my $file_size = -s $fh;
-	if (!$file_size || $file_size < 16) {
-		close $fh;
-		return undef;
-	}
 
 	my $moov = _find_box($fh, 0, $file_size, 'moov');
 	if (!$moov) {
@@ -192,31 +194,50 @@ sub parse {
 		return undef;
 	}
 
+	my $cover_only = $opts->{cover_only} ? 1 : 0;
+	my $with_cover = ($opts->{with_cover} || $cover_only) ? 1 : 0;
+
 	my $state = {
 		tags       => {},
 		raw_tags   => {},
 		has_cover  => 0,
 		cover_len  => 0,
 		cover_art  => undef,
-		with_cover => $opts->{with_cover} ? 1 : 0,
+		with_cover => $with_cover,
+		cover_only => $cover_only,
 	};
 
-	# Inspect moov/udta/meta/ilst (standard iTunes/Mp3tag/Picard/ffmpeg location)
-	my $udta = _find_box($fh, $moov->{data_start}, $moov->{end}, 'udta');
-	if ($udta) {
-		my $meta = _find_box($fh, $udta->{data_start}, $udta->{end}, 'meta');
-		if ($meta) {
-			_parse_meta_box($fh, $meta, $state);
+	# Single pass over moov children to locate 'udta' and direct 'meta' boxes without redundant scans
+	my @meta_boxes;
+	my $mpos   = $moov->{data_start};
+	my $mend   = $moov->{end};
+	my $mguard = 0;
+	while ($mpos + 8 <= $mend && ++$mguard <= 512) {
+		my $box = _read_box_header($fh, $mpos, $mend) or last;
+		if ($box->{type} eq 'udta') {
+			my $udta_meta = _find_box($fh, $box->{data_start}, $box->{end}, 'meta');
+			push @meta_boxes, $udta_meta if $udta_meta;
+		} elsif ($box->{type} eq 'meta') {
+			push @meta_boxes, $box;
 		}
+		last if $box->{end} <= $mpos;
+		$mpos = $box->{end};
 	}
 
-	# Also inspect moov/meta/ilst if present (some ISO BMFF muxers place meta directly under moov)
-	my $direct_meta = _find_box($fh, $moov->{data_start}, $moov->{end}, 'meta');
-	if ($direct_meta) {
-		_parse_meta_box($fh, $direct_meta, $state);
+	for my $meta (@meta_boxes) {
+		_parse_meta_box($fh, $meta, $state);
+		last if $cover_only && defined $state->{cover_art};
 	}
 
 	close $fh;
+
+	if ($cover_only) {
+		return {
+			has_cover => $state->{has_cover} ? 1 : 0,
+			cover_len => $state->{cover_len} || 0,
+			cover_art => $state->{cover_art},
+		};
+	}
 
 	return {
 		tags      => $state->{tags},
@@ -227,10 +248,10 @@ sub parse {
 	};
 }
 
-# Convenience helper to extract raw embedded 'covr' image bytes
+# Convenience helper to extract raw embedded 'covr' image bytes via the cover_only fast path
 sub extract_cover {
 	my ($class, $path) = @_;
-	my $meta = $class->parse($path, { with_cover => 1 });
+	my $meta = $class->parse($path, { with_cover => 1, cover_only => 1 });
 	return ($meta && defined $meta->{cover_art} && length($meta->{cover_art}) > 0)
 		? $meta->{cover_art}
 		: undef;
@@ -250,6 +271,8 @@ sub _read_box_header {
 		my $ext;
 		return undef unless read($fh, $ext, 8) == 8;
 		my ($hi, $lo) = unpack('N2', $ext);
+		# Guard against 64-bit largesize exceeding addressable offset / 32-bit Perl IV precision
+		return undef if $hi > 0x001FFFFF;
 		$size    = ($hi * 4294967296) + $lo;
 		$hdr_len = 16;
 	} elsif ($size == 0) {
@@ -504,7 +527,11 @@ sub _parse_ilst_box {
 
 sub _parse_ilst_item {
 	my ($fh, $item, $state) = @_;
-	my $atom  = $item->{type};
+	my $atom = $item->{type};
+
+	# In cover_only mode, skip non-'covr' ilst items completely
+	return if $state->{cover_only} && $atom ne 'covr';
+
 	my $pos   = $item->{data_start};
 	my $end   = $item->{end};
 	my $guard = 0;
@@ -512,50 +539,74 @@ sub _parse_ilst_item {
 	my ($mean, $name);
 	my @datas;
 
-	while ($pos + 8 <= $end && ++$guard <= 128) {
-		my $sub = _read_box_header($fh, $pos, $end) or last;
-		my $stype = $sub->{type};
-		my $slen  = $sub->{end} - $sub->{data_start};
+	# For small non-'covr' ilst items (<= 256 KB), read the entire item payload in a single read()
+	# to avoid repeated seek() syscalls across child 'mean'/'name'/'data' boxes.
+	my $item_len = $end - $pos;
+	if ($atom ne 'covr' && $item_len > 0 && $item_len <= 256 * 1024) {
+		seek($fh, $pos, SEEK_SET) or return;
+		my $ibuf;
+		return unless read($fh, $ibuf, $item_len) == $item_len;
 
-		if ($stype eq 'mean' && $slen >= 4 && $slen <= 4096) {
-			seek($fh, $sub->{data_start} + 4, SEEK_SET);
-			my $buf;
-			if (read($fh, $buf, $slen - 4) == ($slen - 4)) {
-				$mean = _decode_utf8($buf);
+		my $ioff = 0;
+		while ($ioff + 8 <= $item_len && ++$guard <= 128) {
+			my ($shdr_len, $stype, $s_dstart, $s_end) = _buf_read_box_header(\$ibuf, $ioff, $item_len) or last;
+			my $slen = $s_end - $s_dstart;
+			if ($stype eq 'mean' && $slen >= 4 && $slen <= 4096) {
+				$mean = _decode_utf8(substr($ibuf, $s_dstart + 4, $slen - 4));
+			} elsif ($stype eq 'name' && $slen >= 4 && $slen <= 4096) {
+				$name = _decode_utf8(substr($ibuf, $s_dstart + 4, $slen - 4));
+			} elsif ($stype eq 'data' && $slen >= 8 && $slen <= 256 * 1024) {
+				my $dtype = unpack('N', substr($ibuf, $s_dstart, 4)) & 0x00FFFFFF;
+				my $val   = ($slen > 8) ? substr($ibuf, $s_dstart + 8, $slen - 8) : '';
+				push @datas, { type => $dtype, value => $val };
 			}
-		} elsif ($stype eq 'name' && $slen >= 4 && $slen <= 4096) {
-			seek($fh, $sub->{data_start} + 4, SEEK_SET);
-			my $buf;
-			if (read($fh, $buf, $slen - 4) == ($slen - 4)) {
-				$name = _decode_utf8($buf);
-			}
-		} elsif ($stype eq 'data' && $slen >= 8) {
-			# Guard against huge non-cover boxes; allow up to 32 MB for embedded 'covr' art
-			my $max_len = ($atom eq 'covr') ? (32 * 1024 * 1024) : (256 * 1024);
-			if ($atom eq 'covr' && !$state->{with_cover}) {
-				# Fast metadata-only scan: record cover presence & exact image byte length without loading image
-				my $img_len = $slen - 8;
-				if ($img_len > 0) {
-					$state->{has_cover} = 1;
-					$state->{cover_len} ||= $img_len;
-				}
-			} elsif ($slen <= $max_len) {
-				seek($fh, $sub->{data_start}, SEEK_SET);
-				my $hdr;
-				if (read($fh, $hdr, 8) == 8) {
-					my $dtype = unpack('N', substr($hdr, 0, 4)) & 0x00FFFFFF;
-					my $vlen  = $slen - 8;
-					my $val   = '';
-					if ($vlen > 0) {
-						next unless read($fh, $val, $vlen) == $vlen;
-					}
-					push @datas, { type => $dtype, value => $val };
-				}
-			}
+			last if $s_end <= $ioff;
+			$ioff = $s_end;
 		}
+	} else {
+		while ($pos + 8 <= $end && ++$guard <= 128) {
+			my $sub = _read_box_header($fh, $pos, $end) or last;
+			my $stype = $sub->{type};
+			my $slen  = $sub->{end} - $sub->{data_start};
 
-		last if $sub->{end} <= $pos;
-		$pos = $sub->{end};
+			if ($stype eq 'mean' && $slen >= 4 && $slen <= 4096) {
+				seek($fh, $sub->{data_start} + 4, SEEK_SET);
+				my $buf;
+				if (read($fh, $buf, $slen - 4) == ($slen - 4)) {
+					$mean = _decode_utf8($buf);
+				}
+			} elsif ($stype eq 'name' && $slen >= 4 && $slen <= 4096) {
+				seek($fh, $sub->{data_start} + 4, SEEK_SET);
+				my $buf;
+				if (read($fh, $buf, $slen - 4) == ($slen - 4)) {
+					$name = _decode_utf8($buf);
+				}
+			} elsif ($stype eq 'data' && $slen >= 8) {
+				my $max_len = ($atom eq 'covr') ? (32 * 1024 * 1024) : (256 * 1024);
+				if ($atom eq 'covr' && !$state->{with_cover}) {
+					my $img_len = $slen - 8;
+					if ($img_len > 0) {
+						$state->{has_cover} = 1;
+						$state->{cover_len} ||= $img_len;
+					}
+				} elsif ($slen <= $max_len) {
+					seek($fh, $sub->{data_start}, SEEK_SET);
+					my $hdr;
+					if (read($fh, $hdr, 8) == 8) {
+						my $dtype = unpack('N', substr($hdr, 0, 4)) & 0x00FFFFFF;
+						my $vlen  = $slen - 8;
+						my $val   = '';
+						if ($vlen > 0) {
+							next unless read($fh, $val, $vlen) == $vlen;
+						}
+						push @datas, { type => $dtype, value => $val };
+					}
+				}
+			}
+
+			last if $sub->{end} <= $pos;
+			$pos = $sub->{end};
+		}
 	}
 
 	return unless @datas;
@@ -579,15 +630,7 @@ sub _parse_ilst_item {
 		return unless defined $name && length $name;
 		my $raw_key = (defined $mean && length $mean) ? "----:$mean:$name" : "----:$name";
 		my $lc_name = lc($name);
-		my $canon   = $FREEFORM_MAP{$lc_name};
-		if (!defined $canon) {
-			# Strip com.apple.iTunes namespace (matching Slim::Formats::Movie) and uppercase
-			if (!defined $mean || lc($mean) eq 'com.apple.itunes') {
-				$canon = uc($name);
-			} else {
-				$canon = uc($name);
-			}
-		}
+		my $canon   = $FREEFORM_MAP{$lc_name} // uc($name);
 		for my $d (@datas) {
 			my $decoded = _decode_data_value($d->{type}, $d->{value});
 			next unless defined $decoded && length $decoded;
@@ -597,35 +640,41 @@ sub _parse_ilst_item {
 		return;
 	}
 
-	# Track number / total ('trkn')
+	# Track number / total ('trkn') — supports 6/8-byte packed pairs and 4-byte track-only payloads
 	if ($atom eq 'trkn') {
 		for my $d (@datas) {
 			my $val = $d->{value};
+			my ($num, $tot);
 			if (length($val) >= 6) {
-				my ($num, $tot) = unpack('x2 n n', $val);
-				if ($num && $num > 0) {
-					my $raw = ($tot && $tot > 0) ? "$num/$tot" : "$num";
-					_add_tag($state->{raw_tags}, 'TRKN', $raw);
-					_add_tag($state->{tags}, 'TRACKNUM', $num);
-					_add_tag($state->{tags}, 'TRACKTOTAL', $tot) if $tot && $tot > 0;
-				}
+				($num, $tot) = unpack('x2 n n', $val);
+			} elsif (length($val) >= 4) {
+				($num) = unpack('x2 n', $val);
+			}
+			if ($num && $num > 0) {
+				my $raw = ($tot && $tot > 0) ? "$num/$tot" : "$num";
+				_add_tag($state->{raw_tags}, 'TRKN', $raw);
+				_add_tag($state->{tags}, 'TRACKNUM', $num);
+				_add_tag($state->{tags}, 'TRACKTOTAL', $tot) if $tot && $tot > 0;
 			}
 		}
 		return;
 	}
 
-	# Disc number / total ('disk')
+	# Disc number / total ('disk') — supports 6/8-byte packed pairs and 4-byte disc-only payloads
 	if ($atom eq 'disk') {
 		for my $d (@datas) {
 			my $val = $d->{value};
+			my ($num, $tot);
 			if (length($val) >= 6) {
-				my ($num, $tot) = unpack('x2 n n', $val);
-				if ($num && $num > 0) {
-					my $raw = ($tot && $tot > 0) ? "$num/$tot" : "$num";
-					_add_tag($state->{raw_tags}, 'DISK', $raw);
-					_add_tag($state->{tags}, 'DISC', $num);
-					_add_tag($state->{tags}, 'DISCC', $tot) if $tot && $tot > 0;
-				}
+				($num, $tot) = unpack('x2 n n', $val);
+			} elsif (length($val) >= 4) {
+				($num) = unpack('x2 n', $val);
+			}
+			if ($num && $num > 0) {
+				my $raw = ($tot && $tot > 0) ? "$num/$tot" : "$num";
+				_add_tag($state->{raw_tags}, 'DISK', $raw);
+				_add_tag($state->{tags}, 'DISC', $num);
+				_add_tag($state->{tags}, 'DISCC', $tot) if $tot && $tot > 0;
 			}
 		}
 		return;
@@ -663,11 +712,35 @@ sub _parse_ilst_item {
 	}
 }
 
+sub _buf_read_box_header {
+	my ($buf_ref, $pos, $limit) = @_;
+	return undef if $pos + 8 > $limit;
+	my ($size, $type) = unpack('N a4', substr($$buf_ref, $pos, 8));
+	my $hdr_len = 8;
+
+	if ($size == 1) {
+		return undef if $pos + 16 > $limit;
+		my ($hi, $lo) = unpack('N2', substr($$buf_ref, $pos + 8, 8));
+		return undef if $hi > 0x001FFFFF;
+		$size    = ($hi * 4294967296) + $lo;
+		$hdr_len = 16;
+	} elsif ($size == 0) {
+		$size = $limit - $pos;
+	}
+
+	return undef if $size < $hdr_len;
+	my $end = $pos + $size;
+	return undef if $end > $limit;
+
+	return ($hdr_len, $type, $pos + $hdr_len, $end);
+}
+
 sub _decode_utf8 {
 	my ($bytes) = @_;
 	return '' unless defined $bytes;
 	$bytes =~ s/\x00+$//;
 	utf8::decode($bytes);
+	$bytes =~ s/^\x{FEFF}//;
 	return $bytes;
 }
 
@@ -679,11 +752,18 @@ sub _decode_data_value {
 	if ($dtype == 1) {
 		return _decode_utf8($val);
 	}
-	# 2 = UTF-16BE text
+	# 2 = UTF-16 text (honors leading BOM if present, defaults to UTF-16BE per MP4 spec)
 	if ($dtype == 2) {
-		my $s = eval { Encode::decode('UTF-16BE', $val) };
+		return '' unless length($val);
+		my $enc = 'UTF-16BE';
+		if (length($val) >= 2) {
+			my $bom = substr($val, 0, 2);
+			$enc = 'UTF-16LE' if $bom eq "\xFF\xFE";
+		}
+		my $s = eval { Encode::decode($enc, $val) };
 		return undef unless defined $s;
 		$s =~ s/\x00+$//;
+		$s =~ s/^\x{FEFF}//;
 		return $s;
 	}
 	# 21 = big-endian signed integer

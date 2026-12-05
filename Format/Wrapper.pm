@@ -599,7 +599,7 @@ sub _probeFile {
 	# even when Audio::Scan fails (e.g. mp4a-A9) or ffprobe omits standard iTunes atoms.
 	my $cover_len = 0;
 	if ($path =~ /\.(?:m4a|mp4)$/i) {
-		my $mp4_meta = eval { Plugins::MultichannelAudio::Format::MP4->parse($path, { with_cover => 0 }) };
+		my $mp4_meta = eval { Plugins::MultichannelAudio::Format::MP4->parse($path, { with_cover => 0, file_size => $fsize }) };
 		if (ref $mp4_meta eq 'HASH') {
 			if (ref $mp4_meta->{tags} eq 'HASH') {
 				while (my ($k, $v) = each %{ $mp4_meta->{tags} }) {
