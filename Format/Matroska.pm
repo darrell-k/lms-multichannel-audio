@@ -3,7 +3,7 @@ package Plugins::MultichannelAudio::Format::Matroska;
 use strict;
 use warnings;
 
-use Fcntl qw(SEEK_SET SEEK_CUR SEEK_END);
+use Fcntl qw(SEEK_SET SEEK_CUR);
 
 # Canonical EBML / Matroska Element IDs (with VINT marker bits intact)
 use constant {
@@ -237,13 +237,47 @@ sub _decode_str {
 	return $bytes;
 }
 
+# Convenience helper to extract raw embedded cover image bytes via the cover_only fast path
+sub extract_cover {
+	my ($class, $path) = @_;
+	my $meta = $class->parse($path, { with_cover => 1, cover_only => 1 });
+	return ($meta && defined $meta->{cover_art} && length($meta->{cover_art}) > 0)
+		? $meta->{cover_art}
+		: undef;
+}
+
+# Match a "<start>-<end>" chapter anchor against parsed Matroska chapter entries
+sub find_chapter_for_anchor {
+	my $chapters = (@_ >= 3) ? $_[1] : $_[0];
+	my $anchor   = (@_ >= 3) ? $_[2] : $_[1];
+	return unless ref $chapters eq 'ARRAY' && defined $anchor;
+	return unless $anchor =~ /^([\d.]+)-([\d.]+)$/;
+	my $a_start = $1 + 0;
+
+	for my $idx (0 .. $#$chapters) {
+		my $ch = $chapters->[$idx];
+		next unless ref $ch eq 'HASH';
+		my $cs = ($ch->{start_time} // 0) + 0;
+		my $ce = ($ch->{end_time}   // 0) + 0;
+		if (abs($cs - $a_start) < 0.05 && $ce > $cs) {
+			return wantarray ? ($ch, $idx) : $ch;
+		}
+	}
+	return;
+}
+
 # Parse full Matroska metadata, chapters, cues, and optional cover art
+# Options: { with_cover => 0|1, cover_only => 0|1, file_size => $bytes }
 sub parse {
 	my ($class, $path, $opts) = @_;
 	$opts ||= {};
-	return undef unless defined $path && -f $path;
+	return undef unless defined $path;
 
-	my $file_size = -s $path;
+	my $file_size = $opts->{file_size};
+	if (!defined $file_size) {
+		return undef unless -f $path;
+		$file_size = -s _;
+	}
 	return undef unless $file_size && $file_size > 16;
 
 	open my $fh, '<:raw', $path or return undef;
@@ -254,12 +288,16 @@ sub parse {
 		close $fh;
 		return undef;
 	}
-	my ($ebml_size) = _fh_read_size($fh);
-	if (!defined $ebml_size) {
+	my ($ebml_size, $ebml_unk) = _fh_read_size($fh);
+	my $ebml_data_pos = tell($fh);
+	if (!defined $ebml_size || $ebml_unk || $ebml_data_pos < 0 || ($ebml_data_pos + $ebml_size) > $file_size) {
 		close $fh;
 		return undef;
 	}
-	seek($fh, $ebml_size, SEEK_CUR);
+	if (!seek($fh, $ebml_data_pos + $ebml_size, SEEK_SET)) {
+		close $fh;
+		return undef;
+	}
 
 	# 2. Locate Segment (0x18538067)
 	my $seg_id = _fh_read_id($fh);
@@ -269,31 +307,41 @@ sub parse {
 	}
 	my ($seg_size, $seg_unknown) = _fh_read_size($fh);
 	my $seg_data_start = tell($fh);
-	my $seg_end = (!$seg_unknown && defined $seg_size && ($seg_data_start + $seg_size) <= $file_size)
+	if (!defined $seg_size || $seg_data_start < 0 || $seg_data_start >= $file_size) {
+		close $fh;
+		return undef;
+	}
+	my $seg_end = (!$seg_unknown && ($seg_data_start + $seg_size) <= $file_size)
 		? ($seg_data_start + $seg_size)
 		: $file_size;
 
+	my $cover_only = $opts->{cover_only} ? 1 : 0;
+
 	my $state = {
-		path           => $path,
-		file_size      => $file_size,
-		seg_data_start => $seg_data_start,
-		seg_end        => $seg_end,
-		timecode_scale => 1_000_000, # default 1 ms in ns
-		duration_ticks => 0,
-		title          => undef,
-		tracks         => [],
-		chapters       => [],
-		cues           => [],
-		album_tags     => {},
-		item_tags      => {},
-		chapter_tags   => {},
-		track_tags     => {},
-		cover_art      => undef,
-		has_cover      => 0,
-		first_cluster  => undef,
-		parsed_ids     => {},
-		seek_positions => {},
+		path            => $path,
+		file_size       => $file_size,
+		seg_data_start  => $seg_data_start,
+		seg_end         => $seg_end,
+		timecode_scale  => 1_000_000, # default 1 ms in ns
+		duration_ticks  => 0,
+		title           => undef,
+		tracks          => [],
+		chapters        => [],
+		cues            => [],
+		album_tags      => {},
+		item_tags       => {},
+		chapter_tags    => {},
+		track_tags      => {},
+		cover_art       => undef,
+		cover_len       => 0,
+		has_cover       => 0,
+		has_video_cover => 0,
+		first_cluster   => undef,
+		parsed_ids      => {},
+		seek_positions  => {},
 	};
+
+	my %visited_seekheads;
 
 	# 3. Walk top-level Segment elements up to first Cluster, using SeekHead to jump to trailing Cues/Chapters/Tags
 	seek($fh, $seg_data_start, SEEK_SET);
@@ -310,14 +358,41 @@ sub parse {
 			last;
 		}
 
-		last if $unk || ($data_pos + $sz) > $seg_end;
+		last if $unk || $data_pos < 0 || ($data_pos + $sz) > $seg_end;
 
-		_dispatch_top_element($fh, $state, $id, $data_pos, $sz, $opts);
-		seek($fh, $data_pos + $sz, SEEK_SET);
+		$visited_seekheads{$elem_pos} = 1 if $id == ID_SEEK_HEAD;
+		if (!$cover_only || $id == ID_SEEK_HEAD || $id == ID_TRACKS || $id == ID_ATTACHMENTS) {
+			_dispatch_top_element($fh, $state, $id, $data_pos, $sz, $opts);
+			last if $cover_only && defined $state->{cover_art};
+		}
+		seek($fh, $data_pos + $sz, SEEK_SET) or last;
 	}
 
-	# Jump to any unparsed metadata sections referenced in SeekHead (e.g., Cues/Chapters/Tags at EOF)
-	for my $target_id (ID_INFO, ID_TRACKS, ID_CHAPTERS, ID_CUES, ID_TAGS, ID_ATTACHMENTS) {
+	# Follow chained secondary SeekHead if present (e.g. written by mkvpropedit at EOF)
+	if (!($cover_only && defined $state->{cover_art}) && defined(my $sh_rel = $state->{seek_positions}{ +ID_SEEK_HEAD })) {
+		my $sh_abs = $seg_data_start + $sh_rel;
+		if (!$visited_seekheads{$sh_abs} && $sh_abs >= $seg_data_start && $sh_abs < $seg_end) {
+			$visited_seekheads{$sh_abs} = 1;
+			if (seek($fh, $sh_abs, SEEK_SET)) {
+				my $id = _fh_read_id($fh);
+				if (defined $id && $id == ID_SEEK_HEAD) {
+					my ($sz, $unk) = _fh_read_size($fh);
+					my $data_pos = tell($fh);
+					if (defined $sz && !$unk && $data_pos >= 0 && ($data_pos + $sz) <= $seg_end) {
+						_dispatch_top_element($fh, $state, $id, $data_pos, $sz, $opts);
+					}
+				}
+			}
+		}
+	}
+
+	# Jump to any unparsed metadata sections referenced in SeekHead (e.g., Cues/Chapters/Tags/Attachments at EOF)
+	my @seek_targets = $cover_only
+		? (ID_ATTACHMENTS, ID_TRACKS)
+		: (ID_INFO, ID_TRACKS, ID_CHAPTERS, ID_CUES, ID_TAGS, ID_ATTACHMENTS);
+
+	for my $target_id (@seek_targets) {
+		last if $cover_only && defined $state->{cover_art};
 		next if $state->{parsed_ids}{$target_id};
 		my $rel = $state->{seek_positions}{$target_id};
 		next unless defined $rel;
@@ -325,15 +400,27 @@ sub parse {
 		my $abs_pos = $seg_data_start + $rel;
 		next if $abs_pos < $seg_data_start || $abs_pos >= $seg_end;
 
-		seek($fh, $abs_pos, SEEK_SET);
+		seek($fh, $abs_pos, SEEK_SET) or next;
 		my $id = _fh_read_id($fh);
 		next unless defined $id && $id == $target_id;
 		my ($sz, $unk) = _fh_read_size($fh);
 		next unless defined $sz && !$unk;
 		my $data_pos = tell($fh);
-		next if ($data_pos + $sz) > $seg_end;
+		next if $data_pos < 0 || ($data_pos + $sz) > $seg_end;
 
 		_dispatch_top_element($fh, $state, $id, $data_pos, $sz, $opts);
+	}
+
+	if ($cover_only) {
+		close $fh;
+		return {
+			path            => $path,
+			file_size       => $file_size,
+			has_cover       => $state->{has_cover} ? 1 : 0,
+			has_video_cover => $state->{has_video_cover} ? 1 : 0,
+			cover_len       => $state->{cover_len} || 0,
+			cover_art       => $state->{cover_art},
+		};
 	}
 
 	# Select primary audio track
@@ -386,10 +473,18 @@ sub parse {
 		$ch->{tags}{TITLE} //= $ch->{title} if defined $ch->{title} && length $ch->{title};
 	}
 
-	# Filter & sort Cues for the selected audio track (or all cues if CueTrack omitted)
-	my $tnum = $audio_track->{track_number};
-	my @cues = sort { $a->{time_ns} <=> $b->{time_ns} }
-		grep { !defined $_->{track} || $_->{track} == $tnum } @{ $state->{cues} };
+	# Filter, scale (using finalized TimecodeScale from Info), and sort Cues for the selected audio track
+	my $tnum  = $audio_track->{track_number};
+	my $scale = $state->{timecode_scale} || 1_000_000;
+	my @cues;
+	for my $cue (@{ $state->{cues} }) {
+		next unless !defined $cue->{track} || $cue->{track} == $tnum;
+		my $time_ns      = $cue->{time_ticks} * $scale;
+		$cue->{time_ns}  = $time_ns;
+		$cue->{time_sec} = $time_ns / 1_000_000_000;
+		push @cues, $cue;
+	}
+	@cues = sort { $a->{time_ns} <=> $b->{time_ns} } @cues;
 
 	my $cid_str = $audio_track->{codec_id} || '';
 	my $codec_name = $CODEC_MAP{$cid_str} || lc($cid_str);
@@ -470,21 +565,23 @@ sub parse {
 		tags           => \%merged_tags,
 		chapters       => \@chapters,
 		cues           => \@cues,
-		has_cover      => $state->{has_cover} ? 1 : 0,
-		cover_art      => $state->{cover_art},
+		has_cover       => $state->{has_cover} ? 1 : 0,
+		has_video_cover => $state->{has_video_cover} ? 1 : 0,
+		cover_len       => $state->{cover_len} || 0,
+		cover_art       => $state->{cover_art},
 	};
 }
 
 sub _dispatch_top_element {
 	my ($fh, $state, $id, $data_pos, $sz, $opts) = @_;
-	return if $sz <= 0 || $sz > 64 * 1024 * 1024; # guard against corrupt >64MB metadata blocks
+	return if $sz <= 0;
 
-	# For Attachments, only load binary image payload if requested (or inspect header fast)
-	if ($id == ID_ATTACHMENTS && !$opts->{with_cover} && $sz > 256 * 1024) {
-		$state->{has_cover} = 1;
-		$state->{parsed_ids}{$id} = 1;
+	if ($id == ID_ATTACHMENTS) {
+		_scan_attachments_fh($fh, $state, $data_pos, $sz, $opts);
 		return;
 	}
+
+	return if $sz > 64 * 1024 * 1024; # guard against corrupt >64MB metadata blocks
 
 	my $buf;
 	return unless read($fh, $buf, $sz) == $sz;
@@ -502,8 +599,6 @@ sub _dispatch_top_element {
 		_parse_cues($state, \$buf, 0, $sz);
 	} elsif ($id == ID_TAGS) {
 		_parse_tags($state, \$buf, 0, $sz);
-	} elsif ($id == ID_ATTACHMENTS) {
-		_parse_attachments($state, \$buf, 0, $sz, $opts);
 	}
 }
 
@@ -511,16 +606,16 @@ sub _parse_seek_head {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		if ($id == ID_SEEK) {
 			my ($sid, $spos);
 			my $p = $pos;
 			my $e = $pos + $sz;
 			while ($p < $e) {
 				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
+				my ($csz, $cunk) = _buf_read_size($buf_ref, \$p, $e);
+				last unless defined $csz && !$cunk && ($p + $csz) <= $e;
 				if ($cid == ID_SEEK_ID) {
 					$sid = _decode_uint(substr($$buf_ref, $p, $csz));
 				} elsif ($cid == ID_SEEK_POSITION) {
@@ -540,8 +635,8 @@ sub _parse_info {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		my $chunk = substr($$buf_ref, $pos, $sz);
 		if ($id == ID_TIMECODE_SCALE) {
 			my $ts = _decode_uint($chunk);
@@ -559,16 +654,16 @@ sub _parse_tracks {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		if ($id == ID_TRACK_ENTRY) {
 			my %track = (channels => 2, sample_rate => 48000);
 			my $p = $pos;
 			my $e = $pos + $sz;
 			while ($p < $e) {
 				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
+				my ($csz, $cunk) = _buf_read_size($buf_ref, \$p, $e);
+				last unless defined $csz && !$cunk && ($p + $csz) <= $e;
 				my $chunk = substr($$buf_ref, $p, $csz);
 				if ($cid == ID_TRACK_NUMBER) {
 					$track{track_number} = _decode_uint($chunk);
@@ -587,8 +682,8 @@ sub _parse_tracks {
 					my $ae = $p + $csz;
 					while ($ap < $ae) {
 						my $aid = _buf_read_id($buf_ref, \$ap, $ae) // last;
-						my ($asz) = _buf_read_size($buf_ref, \$ap, $ae);
-						last unless defined $asz && ($ap + $asz) <= $ae;
+						my ($asz, $aunk) = _buf_read_size($buf_ref, \$ap, $ae);
+						last unless defined $asz && !$aunk && ($ap + $asz) <= $ae;
 						my $achunk = substr($$buf_ref, $ap, $asz);
 						if ($aid == ID_SAMPLING_FREQ) {
 							$track{sample_rate} = _decode_float($achunk);
@@ -603,7 +698,10 @@ sub _parse_tracks {
 				$p += $csz;
 			}
 			push @{ $state->{tracks} }, \%track;
-			$state->{has_cover} = 1 if ($track{track_type} || 0) == 1;
+			if (($track{track_type} || 0) == 1) {
+				$state->{has_cover}       = 1;
+				$state->{has_video_cover} = 1;
+			}
 		}
 		$pos += $sz;
 	}
@@ -613,15 +711,15 @@ sub _parse_chapters {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		if ($id == ID_EDITION_ENTRY) {
 			my $p = $pos;
 			my $e = $pos + $sz;
 			while ($p < $e) {
 				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
+				my ($csz, $cunk) = _buf_read_size($buf_ref, \$p, $e);
+				last unless defined $csz && !$cunk && ($p + $csz) <= $e;
 				if ($cid == ID_CHAPTER_ATOM) {
 					_parse_chapter_atom($state, $buf_ref, $p, $p + $csz);
 				}
@@ -639,8 +737,8 @@ sub _parse_chapter_atom {
 
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		my $chunk = substr($$buf_ref, $pos, $sz);
 		if ($id == ID_CHAPTER_UID) {
 			$ch{uid} = _decode_uint($chunk);
@@ -657,8 +755,8 @@ sub _parse_chapter_atom {
 			my $de = $pos + $sz;
 			while ($dp < $de) {
 				my $did = _buf_read_id($buf_ref, \$dp, $de) // last;
-				my ($dsz) = _buf_read_size($buf_ref, \$dp, $de);
-				last unless defined $dsz && ($dp + $dsz) <= $de;
+				my ($dsz, $dunk) = _buf_read_size($buf_ref, \$dp, $de);
+				last unless defined $dsz && !$dunk && ($dp + $dsz) <= $de;
 				if ($did == ID_CHAP_STRING && !defined $ch{title}) {
 					$ch{title} = _decode_str(substr($$buf_ref, $dp, $dsz));
 				}
@@ -675,21 +773,20 @@ sub _parse_chapter_atom {
 
 sub _parse_cues {
 	my ($state, $buf_ref, $pos, $end) = @_;
-	my $scale = $state->{timecode_scale} || 1_000_000;
 	my $seg_start = $state->{seg_data_start};
 
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		if ($id == ID_CUE_POINT) {
 			my ($cue_time, $cue_track, $cue_cluster_pos, $cue_rel_pos);
 			my $p = $pos;
 			my $e = $pos + $sz;
 			while ($p < $e) {
 				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
+				my ($csz, $cunk) = _buf_read_size($buf_ref, \$p, $e);
+				last unless defined $csz && !$cunk && ($p + $csz) <= $e;
 				if ($cid == ID_CUE_TIME) {
 					$cue_time = _decode_uint(substr($$buf_ref, $p, $csz));
 				} elsif ($cid == ID_CUE_TRACK_POSITIONS) {
@@ -697,8 +794,8 @@ sub _parse_cues {
 					my $te = $p + $csz;
 					while ($tp < $te) {
 						my $tid = _buf_read_id($buf_ref, \$tp, $te) // last;
-						my ($tsz) = _buf_read_size($buf_ref, \$tp, $te);
-						last unless defined $tsz && ($tp + $tsz) <= $te;
+						my ($tsz, $tunk) = _buf_read_size($buf_ref, \$tp, $te);
+						last unless defined $tsz && !$tunk && ($tp + $tsz) <= $te;
 						my $tchunk = substr($$buf_ref, $tp, $tsz);
 						if ($tid == ID_CUE_TRACK) {
 							$cue_track = _decode_uint($tchunk);
@@ -713,11 +810,8 @@ sub _parse_cues {
 				$p += $csz;
 			}
 			if (defined $cue_time && defined $cue_cluster_pos) {
-				my $time_ns = $cue_time * $scale;
 				push @{ $state->{cues} }, {
 					time_ticks  => $cue_time,
-					time_ns     => $time_ns,
-					time_sec    => $time_ns / 1_000_000_000,
 					track       => $cue_track,
 					cluster_pos => $seg_start + $cue_cluster_pos,
 					rel_pos     => $cue_rel_pos,
@@ -758,8 +852,8 @@ sub _parse_tags {
 	my ($state, $buf_ref, $pos, $end) = @_;
 	while ($pos < $end) {
 		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
+		my ($sz, $unk) = _buf_read_size($buf_ref, \$pos, $end);
+		last unless defined $sz && !$unk && ($pos + $sz) <= $end;
 		if ($id == ID_TAG) {
 			my $target_type = 50;
 			my (@chap_uids, $track_uid, $attach_uid);
@@ -768,15 +862,15 @@ sub _parse_tags {
 			my $e = $pos + $sz;
 			while ($p < $e) {
 				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
+				my ($csz, $cunk) = _buf_read_size($buf_ref, \$p, $e);
+				last unless defined $csz && !$cunk && ($p + $csz) <= $e;
 				if ($cid == ID_TARGETS) {
 					my $tp = $p;
 					my $te = $p + $csz;
 					while ($tp < $te) {
 						my $tid = _buf_read_id($buf_ref, \$tp, $te) // last;
-						my ($tsz) = _buf_read_size($buf_ref, \$tp, $te);
-						last unless defined $tsz && ($tp + $tsz) <= $te;
+						my ($tsz, $tunk) = _buf_read_size($buf_ref, \$tp, $te);
+						last unless defined $tsz && !$tunk && ($tp + $tsz) <= $te;
 						my $tchunk = substr($$buf_ref, $tp, $tsz);
 						if ($tid == ID_TARGET_TYPE_VALUE) {
 							$target_type = _decode_uint($tchunk);
@@ -795,8 +889,8 @@ sub _parse_tags {
 					my $se = $p + $csz;
 					while ($sp < $se) {
 						my $sid = _buf_read_id($buf_ref, \$sp, $se) // last;
-						my ($ssz) = _buf_read_size($buf_ref, \$sp, $se);
-						last unless defined $ssz && ($sp + $ssz) <= $se;
+						my ($ssz, $sunk) = _buf_read_size($buf_ref, \$sp, $se);
+						last unless defined $ssz && !$sunk && ($sp + $ssz) <= $se;
 						my $schunk = substr($$buf_ref, $sp, $ssz);
 						if ($sid == ID_TAG_NAME) {
 							$tname = uc(_decode_str($schunk));
@@ -839,36 +933,75 @@ sub _parse_tags {
 	}
 }
 
-sub _parse_attachments {
-	my ($state, $buf_ref, $pos, $end, $opts) = @_;
-	while ($pos < $end) {
-		my $id = _buf_read_id($buf_ref, \$pos, $end) // last;
-		my ($sz) = _buf_read_size($buf_ref, \$pos, $end);
-		last unless defined $sz && ($pos + $sz) <= $end;
-		if ($id == ID_ATTACHED_FILE) {
-			my ($fname, $mime, $fdata);
-			my $p = $pos;
-			my $e = $pos + $sz;
-			while ($p < $e) {
-				my $cid = _buf_read_id($buf_ref, \$p, $e) // last;
-				my ($csz) = _buf_read_size($buf_ref, \$p, $e);
-				last unless defined $csz && ($p + $csz) <= $e;
-				if ($cid == ID_FILE_NAME) {
-					$fname = _decode_str(substr($$buf_ref, $p, $csz));
-				} elsif ($cid == ID_FILE_MEDIA_TYPE) {
-					$mime = lc(_decode_str(substr($$buf_ref, $p, $csz)));
+# Walk Attachments via seek to verify image MIME/filename and capture exact cover_len
+# without loading multi-MB FileData payloads during metadata scans (with_cover => 0).
+sub _scan_attachments_fh {
+	my ($fh, $state, $data_pos, $sz, $opts) = @_;
+	return if $sz <= 0;
+	my $end = $data_pos + $sz;
+	return if $end > $state->{seg_end};
+
+	$state->{parsed_ids}{ +ID_ATTACHMENTS } = 1;
+	seek($fh, $data_pos, SEEK_SET) or return;
+
+	my $guard = 0;
+	while (tell($fh) < $end && ++$guard <= 256) {
+		my $id = _fh_read_id($fh);
+		last unless defined $id;
+		my ($elen, $unk) = _fh_read_size($fh);
+		last unless defined $elen && !$unk;
+		my $epos = tell($fh);
+		last if $epos < 0 || ($epos + $elen) > $end;
+
+		if ($id == ID_ATTACHED_FILE && $elen > 0) {
+			my ($fname, $mime, $fdata_pos, $fdata_len);
+			my $fend   = $epos + $elen;
+			my $cguard = 0;
+			while (tell($fh) < $fend && ++$cguard <= 64) {
+				my $cid = _fh_read_id($fh);
+				last unless defined $cid;
+				my ($clen, $cunk) = _fh_read_size($fh);
+				last unless defined $clen && !$cunk;
+				my $cpos = tell($fh);
+				last if $cpos < 0 || ($cpos + $clen) > $fend;
+
+				if ($cid == ID_FILE_NAME && $clen > 0 && $clen <= 4096) {
+					my $buf;
+					if (read($fh, $buf, $clen) == $clen) {
+						$fname = _decode_str($buf);
+					}
+				} elsif ($cid == ID_FILE_MEDIA_TYPE && $clen > 0 && $clen <= 1024) {
+					my $buf;
+					if (read($fh, $buf, $clen) == $clen) {
+						$mime = lc(_decode_str($buf));
+					}
 				} elsif ($cid == ID_FILE_DATA) {
-					$fdata = substr($$buf_ref, $p, $csz) if $opts->{with_cover};
+					$fdata_pos = $cpos;
+					$fdata_len = $clen;
 				}
-				$p += $csz;
+				seek($fh, $cpos + $clen, SEEK_SET) or last;
 			}
-			if (($mime && $mime =~ m{^image/(?:jpeg|jpg|png|gif|bmp)$})
-				|| ($fname && $fname =~ /\.(?:jpe?g|png|gif|bmp)$/i)) {
+
+			if (defined $fdata_len && $fdata_len > 0
+				&& (($mime && $mime =~ m{^image/(?:jpe?g|png|gif|bmp)$})
+					|| ($fname && $fname =~ /\.(?:jpe?g|png|gif|bmp)$/i)))
+			{
 				$state->{has_cover} = 1;
-				$state->{cover_art} //= $fdata if defined $fdata && length $fdata;
+				$state->{cover_len} ||= $fdata_len;
+				if ($opts->{with_cover} && !defined $state->{cover_art} && $fdata_len <= 32 * 1024 * 1024) {
+					if (seek($fh, $fdata_pos, SEEK_SET)) {
+						my $img;
+						if (read($fh, $img, $fdata_len) == $fdata_len) {
+							$state->{cover_art} = $img;
+						}
+					}
+				}
+				last if $opts->{with_cover}  && defined $state->{cover_art};
+				last if !$opts->{with_cover} && $state->{cover_len};
 			}
 		}
-		$pos += $sz;
+
+		seek($fh, $epos + $elen, SEEK_SET) or last;
 	}
 }
 
@@ -1022,8 +1155,8 @@ sub _peek_first_audio_frame {
 				my ($p, $e) = (0, $sz);
 				while ($p < $e) {
 					my $gid = _buf_read_id(\$bg, \$p, $e) // last;
-					my ($gsz) = _buf_read_size(\$bg, \$p, $e);
-					last unless defined $gsz && ($p + $gsz) <= $e;
+					my ($gsz, $gunk) = _buf_read_size(\$bg, \$p, $e);
+					last unless defined $gsz && !$gunk && ($p + $gsz) <= $e;
 					if ($gid == ID_BLOCK) {
 						my $blk = substr($bg, $p, $gsz);
 						my ($tnum, undef, $frames) = unpack_block(\$blk);
@@ -1441,7 +1574,7 @@ if (!caller && @ARGV) {
 	printf "File       : %s (%d bytes)\n", $meta->{path}, $meta->{file_size};
 	printf "Codec      : %s (%s) profile='%s'\n", $meta->{codec}, $meta->{codec_id}, $meta->{profile};
 	printf "Format     : %d ch, %d Hz, %d-bit, %.3f s\n", $meta->{channels}, $meta->{sample_rate}, $meta->{sample_size}, $meta->{secs};
-	printf "Cover Art  : %s (%d bytes)\n", $meta->{has_cover} ? 'YES' : 'NO', defined $meta->{cover_art} ? length($meta->{cover_art}) : 0;
+	printf "Cover Art  : %s (%d bytes)\n", $meta->{has_cover} ? 'YES' : 'NO', defined $meta->{cover_art} ? length($meta->{cover_art}) : ($meta->{cover_len} || 0);
 	printf "Cues       : %d entries\n", scalar(@{ $meta->{cues} });
 	printf "Tags       : %d keys\n", scalar(keys %{ $meta->{tags} });
 	for my $k (sort keys %{ $meta->{tags} }) {
