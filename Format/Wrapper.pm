@@ -185,13 +185,10 @@ sub getTag {
 		return $native ? $native->getTag($url, $anchor) : undef;
 	}
 
-	# Fast path for 1- and 2-channel native FLAC files: inspect 26-byte STREAMINFO without spawning ffprobe
-	if ($path =~ /\.flac$/i) {
-		my $flac_ch = _peekFlacChannels($path);
-		if (defined $flac_ch && $flac_ch <= 2) {
-			my $native = _ensureNativeLoaded(_nativeClassForPath($path));
-			return $native ? $native->getTag($url, $anchor) : undef;
-		}
+	# native processing for all flac files.
+	if ($path =~ /\.(?:flac|flc|fla)$/i) {
+		my $native = _ensureNativeLoaded(_nativeClassForPath($path));
+		return $native ? $native->getTag($url, $anchor) : undef;
 	}
 
 	# Fast path for 1- and 2-channel standard MP4/M4A files (AAC/ALAC/MP3) without spawning ffprobe,
